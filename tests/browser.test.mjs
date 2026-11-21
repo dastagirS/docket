@@ -1246,7 +1246,12 @@ test("form focus: white highlights, padded controls, neutral compact frames, key
   const server = await startServer(join(directory, "test.sqlite"));
   const browser = async (...arguments_) => (await execute("agent-browser", ["--session", session, ...arguments_], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout;
   const focus = async (selector) => {
-    if (selector === "#ticket-description" && /true/.test(await browser("eval", "document.getElementById('ticket-description').hidden"))) await browser("click", "#edit-description");
+    // The label field above the description grows with project labels, so the preview can
+    // start under the pinned footer; scroll it into view like every other field.
+    if (selector === "#ticket-description" && /true/.test(await browser("eval", "document.getElementById('ticket-description').hidden"))) {
+      await browser("eval", "document.getElementById('edit-description').scrollIntoView({block:'center'}); true");
+      await browser("click", "#edit-description");
+    }
     await browser("eval", `document.querySelector(${JSON.stringify(selector)}).scrollIntoView({block:'center'}); true`);
     await browser("click", selector);
     assert.match(await browser("eval", `document.activeElement === document.querySelector(${JSON.stringify(selector)})`), /true/);
@@ -1715,6 +1720,49 @@ test("images: upload, render in the description, delete, and reject non-images",
     await browser("click", "#save-ticket");
     await browser("wait", "--fn", "!document.getElementById('save-ticket').disabled && document.getElementById('ticket-description').hidden");
     assert.equal((await request(server.origin, path)).description, "");
+  } finally {
+    try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("ticket labels: add the first project label from the ticket dialog", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-label-add-"));
+  const session = `docket-label-add-${process.pid}`;
+  const server = await startServer(join(directory, "test.sqlite"));
+  const browser = async (...arguments_) => (await execute("agent-browser", ["--session", session, ...arguments_], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout;
+  try {
+    const project = await request(server.origin, "/api/projects", "POST", { name: "Fresh", key: "FRESH" });
+    const ticket = await request(server.origin, `/api/projects/${project.id}/tickets`, "POST", { title: "Needs a label" });
+    assert.deepEqual(project.labels, [], "The fixture must start without project labels");
+    await browser("open", `${server.origin}/projects/${project.id}`);
+    await browser("click", `[data-ticket-id="${ticket.id}"]`);
+    await browser("wait", "--fn", "document.getElementById('ticket-add-label') !== null");
+    assert.match(await browser("eval", `(() => {
+      const button = document.getElementById('ticket-add-label');
+      if (button.textContent.trim() !== 'Add label') throw new Error('Empty label state must offer an add control: ' + button.textContent.trim());
+      if (document.querySelector('#ticket-labels-label').nextElementSibling?.tagName !== 'BUTTON') throw new Error('The add control must replace the empty sentence');
+      return 'PASS';
+    })()`), /PASS/);
+    await browser("click", "#ticket-add-label");
+    await browser("fill", "#ticket-label-input", " Review ");
+    await browser("click", "#ticket-label-save");
+    await browser("wait", "--fn", "document.querySelector('.label-chip.selectable[aria-pressed=\"true\"]')?.textContent.trim() === 'review'");
+    const updated = await request(server.origin, `/api/projects/${project.id}`);
+    assert.deepEqual(updated.labels, ["review"], "A label added from a ticket becomes project vocabulary");
+    assert.match(await browser("eval", "[...document.getElementById('label-filter').options].map(option => option.value).join(',')"), /review/, "The board filter must offer the new label");
+    await browser("click", "#save-ticket");
+    await browser("wait", "--fn", "!document.getElementById('save-ticket').disabled");
+    const saved = await request(server.origin, `/api/projects/${project.id}/tickets/${ticket.id}`);
+    assert.deepEqual(saved.labels, ["review"], "The new label must be selectable on the ticket immediately");
+    assert.equal(saved.version, 2, "Creating the label does not touch the ticket; the save does");
+    if (process.env.DOCKET_SCREENSHOTS) {
+      await mkdir(process.env.DOCKET_SCREENSHOTS, { recursive: true });
+      await browser("eval", "document.getElementById('ticket-labels-label').scrollIntoView({block:'center'}); true");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "ticket-label-add-1440.png"));
+      await browser("set", "viewport", "390", "844");
+      await browser("eval", "document.getElementById('ticket-labels-label').scrollIntoView({block:'center'}); true");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "ticket-label-add-390.png"));
+    }
   } finally {
     try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
   }

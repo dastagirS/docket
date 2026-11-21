@@ -2,9 +2,10 @@
   import { onDestroy, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { renderDescription } from "./markdown";
-  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, projectPath, ticketPath, uploadAttachment, readTicket, readPage, readAttachment, readComment, readEvent, readCommentResult, dateLabel, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
+  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, LABELS_MAX, LABEL_BYTES_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, labelProblem, normalizeLabel, projectPath, ticketPath, uploadAttachment, readProject, readTicket, readPage, readAttachment, readComment, readEvent, readCommentResult, dateLabel, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
 
   export let onsaved: (projectID: number) => Promise<void>;
+  export let onlabelschanged: (project: Project) => Promise<void>;
   export let notify: (message: string) => void;
   let dialog: HTMLDialogElement;
   let titleInput: HTMLTextAreaElement;
@@ -26,6 +27,10 @@
   let status = "";
   let assignee = "";
   let labels: string[] = [];
+  let labelDraft = "";
+  let labelError = "";
+  let labelEditing = false;
+  let labelAdding = false;
   let parentID: number | null = null;
   let subtickets: Ticket[] = [];
   let subticketsArchived = false;
@@ -268,6 +273,35 @@
     if (failure instanceof ApiError && failure.status === 409) reload = true;
     return errorMessage(failure) + (failure instanceof ApiError ? "" : " Reload to check the result before submitting again.");
   }
+  // A label is project vocabulary, so adding one here publishes it for every ticket.
+  async function addProjectLabel(): Promise<void> {
+    if (pending || labelAdding || !project) return;
+    const name = normalizeLabel(labelDraft);
+    const problem = labelProblem(name, project.labels);
+    if (problem) {
+      labelError = problem;
+      return;
+    }
+    labelAdding = true;
+    labelError = "";
+    try {
+      const saved = await api(projectPath(project.id), { method: "PATCH", headers: { "If-Match": `"${project.version}"` }, body: JSON.stringify({ name: project.name, statuses: project.statuses, labels: [...project.labels, name] }) }, readProject);
+      project = saved;
+      labelDraft = "";
+      labelEditing = false;
+      if (!labels.includes(name) && labels.length < TICKET_LABELS_MAX) {
+        labels = [...labels, name];
+        dirty = true;
+      }
+      await onlabelschanged(saved);
+    } catch (failure) {
+      labelError = failureMessage(failure);
+    } finally { labelAdding = false; }
+  }
+  function labelKeyPressed(event: KeyboardEvent): void {
+    if (event.key === "Enter") { event.preventDefault(); run(addProjectLabel); }
+    if (event.key === "Escape") { event.preventDefault(); labelEditing = false; labelDraft = ""; labelError = ""; }
+  }
   function toggleLabel(name: string): void {
     if (pending) return;
     if (labels.includes(name)) {
@@ -371,11 +405,19 @@
       {#if project?.labels.length}
         <div class="label-picker" role="group" aria-labelledby="ticket-labels-label">
           {#each project.labels as name (name)}<button type="button" class="label-chip selectable" class:selected={labels.includes(name)} aria-pressed={labels.includes(name)} disabled={pending} onclick={() => toggleLabel(name)}>{name}</button>{/each}
+          <button type="button" id="ticket-add-label" class="label-chip add" aria-label="Add a project label" aria-expanded={labelEditing} disabled={pending || labelAdding || project.labels.length >= LABELS_MAX} onclick={() => { labelEditing = !labelEditing; labelDraft = ""; labelError = ""; }}><Icon name="plus" />{labelEditing ? "Close" : "Label"}</button>
         </div>
-        <small>Pick from this project's labels (up to {TICKET_LABELS_MAX}). Change the list in project settings.</small>
       {:else}
-        <small class="muted">No labels defined. Add them in project settings, then tickets can use them.</small>
+        <button type="button" id="ticket-add-label" class="label-chip add" aria-label="Add the first project label" aria-expanded={labelEditing} disabled={pending || labelAdding} onclick={() => { labelEditing = true; labelDraft = ""; labelError = ""; }}><Icon name="plus" /> Add label</button>
       {/if}
+      {#if labelEditing}
+        <div class="label-add">
+          <input id="ticket-label-input" type="text" bind:value={labelDraft} oninput={() => { labelError = ""; }} onkeydown={labelKeyPressed} maxlength={LABEL_BYTES_MAX} placeholder="e.g. ui" autocomplete="off" aria-label="New project label name" aria-describedby="ticket-label-help" disabled={pending || labelAdding}>
+          <button id="ticket-label-save" type="button" class="quiet bordered" disabled={pending || labelAdding} onclick={() => run(addProjectLabel)}>Add</button>
+        </div>
+      {/if}
+      {#if labelError}<p id="ticket-label-error" class="form-error" role="alert">{labelError}</p>{/if}
+      <small id="ticket-label-help">{project?.labels.length ? `Pick from this project's labels (up to ${TICKET_LABELS_MAX}). A label added here becomes available on every ticket.` : "No labels yet. Add one here and it becomes available on every ticket in this project."}</small>
     </div>
     <div class="description-field">
       <label id="description-label" for="ticket-description">Description</label>

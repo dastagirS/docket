@@ -84,6 +84,18 @@ function integer(value: unknown, minimum = 1): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) throw new Error("Invalid server identifier or version");
   return value;
 }
+// One definition of the label rules, shared by the project editor and the ticket picker.
+export function normalizeLabel(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
+export function labelProblem(name: string, existing: string[]): string {
+  if (!name) return "Enter a label name.";
+  if (new TextEncoder().encode(name).length > LABEL_BYTES_MAX) return `Label names must fit within ${LABEL_BYTES_MAX} UTF-8 bytes.`;
+  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return "Use lowercase letters, digits, or single hyphens, e.g. ui-fixes.";
+  if (existing.includes(name)) return "That label already exists.";
+  if (existing.length >= LABELS_MAX) return `Label limit reached (${LABELS_MAX}).`;
+  return "";
+}
 function labelList(value: unknown, maximum: number): string[] {
   if (!Array.isArray(value) || value.length > maximum) throw new Error("Invalid server labels");
   return value.map(text);

@@ -2,7 +2,7 @@
   import { onMount, tick } from "svelte";
   import { on } from "svelte/events";
   import Icon from "./Icon.svelte";
-  import { api, ApiError, errorMessage, DEFAULT_STATUSES, LABELS_MAX, LABEL_BYTES_MAX, STATUSES_MAX, STATUS_BYTES_MAX, projectPath, readProject, type Project } from "./api";
+  import { api, ApiError, errorMessage, labelProblem, normalizeLabel, DEFAULT_STATUSES, LABELS_MAX, LABEL_BYTES_MAX, STATUSES_MAX, STATUS_BYTES_MAX, projectPath, readProject, type Project } from "./api";
 
   export let onsaved: (project: Project) => Promise<void>;
   export let onarchived: (project: Project) => Promise<void>;
@@ -202,18 +202,10 @@
   function run(action: () => Promise<void>): void { action().catch((failure: unknown) => notify(errorMessage(failure))); }
   // Labels are a closed vocabulary, so folding case and spaces prevents a needless rejection
   // without letting a mistyped name become a new label.
-  function normalizeLabelInput(value: string): string {
-    return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
-  }
   function addLabel(): boolean {
     if (pending) return false;
-    const name = normalizeLabelInput(labelDraft);
-    let message = "";
-    if (!name) message = "Enter a label name.";
-    else if (new TextEncoder().encode(name).length > LABEL_BYTES_MAX) message = `Label names must fit within ${LABEL_BYTES_MAX} UTF-8 bytes.`;
-    else if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) message = "Use lowercase letters, digits, or single hyphens, e.g. ui-fixes.";
-    else if (labels.includes(name)) message = "That label already exists.";
-    else if (labels.length >= LABELS_MAX) message = `Label limit reached (${LABELS_MAX}).`;
+    const name = normalizeLabel(labelDraft);
+    const message = labelProblem(name, labels);
     if (message) { labelError = message; return false; }
     labels = [...labels, name];
     labelDraft = "";

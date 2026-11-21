@@ -194,6 +194,13 @@
       if (project?.id === selectedID) await ticketDialog.sync(project);
     } finally { syncing = false; }
   }
+  // A label added from a ticket keeps the current filters: only the vocabulary changed.
+  async function labelsChanged(updated: Project): Promise<void> {
+    await loadProjects();
+    if (project?.id !== updated.id) return;
+    project = updated;
+    if (labelFilter && !updated.labels.includes(labelFilter)) labelFilter = "";
+  }
   async function projectSaved(saved: Project): Promise<void> {
     await loadProjects();
     search = "";
@@ -307,4 +314,4 @@
 <div id="notification" role="status" aria-live="polite" hidden={!notification}>{notification}</div>
 <dialog id="copy-link-dialog" class="project-dialog" bind:this={copyDialog}><form method="dialog"><div class="dialog-heading"><h2>Project URL</h2><button id="close-copy-link" class="icon-button" aria-label="Close project URL"><Icon name="close" /></button></div><p class="muted">Automatic copying is unavailable. Copy the selected link.</p><label>Project URL<input id="project-url" bind:this={copyInput} value={copyLink} readonly></label></form></dialog>
 <ProjectDialog bind:this={projectDialog} onsaved={projectSaved} onarchived={projectArchived} {notify} />
-<TicketDialog bind:this={ticketDialog} onsaved={async (projectID) => { if (project?.id === projectID) await loadProject(projectID, tickets.length); }} {notify} />
+<TicketDialog bind:this={ticketDialog} onsaved={async (projectID) => { if (project?.id === projectID) await loadProject(projectID, tickets.length); }} onlabelschanged={labelsChanged} {notify} />

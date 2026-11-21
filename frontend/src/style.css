@@ -243,6 +243,9 @@ dialog::backdrop{background:#0008;backdrop-filter:blur(3px)}
 .label-chip.selectable{cursor:pointer;transition:background .12s,border-color .12s,color .12s}
 .label-chip.selectable:hover{background:#252329;border-color:#4a4453;color:#e6e2ee}
 .label-chip.selected{border-color:#8d7cb8;background:#332a45;color:#e7def7}
+.label-chip.add{border-style:dashed;color:var(--muted);gap:4px}
+.label-chip.add:hover{color:var(--text);border-color:#4a4453}
+.label-chip.add .icon{width:11px;height:11px}
 .label-chip.removable{padding-right:2px}
 .label-remove{display:grid;place-items:center;width:18px;height:18px;padding:0;border-radius:4px;color:#8f88a0}
 .label-remove .icon{width:11px;height:11px}
