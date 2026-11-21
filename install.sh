@@ -6,6 +6,11 @@ fail() {
     exit 1
 }
 
+# Steps go to stderr so `curl | sh` still shows progress while stdout keeps its result line.
+say() {
+    printf 'docket installer: %s\n' "$1" >&2
+}
+
 cleanup() {
     status=$?
     trap - 0
@@ -21,18 +26,30 @@ cleanup() {
 }
 
 download() {
-    if ! curl --disable --fail --silent --show-error --location \
+    # A terminal gets a progress bar so a slow download does not look stuck; piped or
+    # logged runs stay silent and keep their output deterministic.
+    if [ -t 2 ]; then
+        progress='--progress-bar'
+    else
+        progress='--silent'
+    fi
+    # Redirect headers are recorded because a "latest" download starts at a tag-less URL:
+    # the first Location names the release it selected, so the result can print a version
+    # without a second request.
+    if ! curl --disable --fail $progress --show-error --location \
         --proto '=https' --proto-redir '=https' --tlsv1.2 \
         --connect-timeout "$connection_timeout_seconds" --max-time "$download_timeout_seconds" \
-        --max-redirs "$redirects_max" --max-filesize "$3" --output "$2" "$1"; then
+        --max-redirs "$redirects_max" --max-filesize "$3" --output "$2" \
+        --dump-header "$headers_file" "$1"; then
         fail 'Download failed. No existing installation was changed.'
     fi
 }
 
 main() {
     if [ "$#" -eq 1 ] && { [ "$1" = '--help' ] || [ "$1" = '-h' ]; }; then
-        printf '%s\n' 'Install Docket for Linux x86-64 or Apple Silicon macOS.' \
+        printf '%s\n' 'Install or update Docket for Linux x86-64 or Apple Silicon macOS.' \
             'Usage: sh install.sh' \
+            'An existing docket at the destination is replaced atomically.' \
             'DOCKET_VERSION: latest (default) or a stable tag such as v0.1.0' \
             'DOCKET_INSTALL_DIR: absolute destination directory (default: $HOME/.local/bin)' \
             'Requires curl 8.4+, sha256sum or shasum, and standard system utilities.' \
@@ -53,12 +70,12 @@ main() {
     operating_system=$(uname -s) || fail 'Cannot determine the operating system.'
     architecture=$(uname -m) || fail 'Cannot determine the CPU architecture.'
     case "$operating_system/$architecture" in
-        Linux/x86_64|Linux/amd64) asset=docket-linux-amd64 ;;
-        Darwin/arm64|Darwin/aarch64) asset=docket-darwin-arm64 ;;
+        Linux/x86_64|Linux/amd64) asset=docket-linux-amd64 ; platform='Linux x86-64' ;;
+        Darwin/arm64|Darwin/aarch64) asset=docket-darwin-arm64 ; platform='Apple Silicon macOS' ;;
         Darwin/x86_64)
             command -v sysctl >/dev/null 2>&1 || fail 'Cannot identify Apple Silicon hardware.'
             [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || fail 'Intel macOS is not supported.'
-            asset=docket-darwin-arm64 ;;
+            asset=docket-darwin-arm64 ; platform='Apple Silicon macOS' ;;
         *) fail 'Supported releases: Linux x86-64 and Apple Silicon macOS.' ;;
     esac
     if command -v sha256sum >/dev/null 2>&1; then checksum_command=sha256sum
@@ -86,6 +103,7 @@ main() {
     else
         release_url=$repository/releases/download/$version
     fi
+    say "platform: $platform, release: $version"
     connection_timeout_seconds=10
     download_timeout_seconds=120
     redirects_max=3
@@ -101,7 +119,24 @@ main() {
     temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/docket-install.XXXXXXXX") || fail 'Cannot create a private temporary directory.'
     trap cleanup 0
     trap 'exit 1' HUP INT TERM
+    headers_file=$temporary_directory/headers
+    say 'downloading release metadata'
     download "$release_url/SHA256SUMS" "$temporary_directory/SHA256SUMS" "$checksum_bytes_max"
+    resolved_version=$version
+    if [ "$version" = latest ]; then
+        first_location=$(tr -d '\r' < "$headers_file" | awk 'tolower($1) == "location:" { print $2; exit }')
+        case "$first_location" in
+            */releases/download/*)
+                candidate=${first_location#*/releases/download/}
+                candidate=${candidate%%/*}
+                if printf '%s\n' "$candidate" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+                    resolved_version=$candidate
+                fi
+                ;;
+        esac
+        say "latest release is $resolved_version"
+    fi
+    say "downloading $asset"
     expected=$(awk -v asset="$asset" -v checksum_length="$checksum_hex_length" '
         $2 == asset {
             count++
@@ -111,6 +146,7 @@ main() {
         END { if (count != 1 || invalid) exit 1; print checksum }
     ' "$temporary_directory/SHA256SUMS") || fail 'Missing, duplicated, or malformed binary checksum.'
     download "$release_url/$asset" "$temporary_directory/$asset" "$binary_bytes_max"
+    say 'verifying SHA-256 and executable format'
     if [ "$checksum_command" = sha256sum ]; then
         actual=$(sha256sum < "$temporary_directory/$asset") || fail 'Cannot calculate the binary checksum.'
     else
@@ -132,6 +168,11 @@ main() {
         codesign --verify --strict "$temporary_directory/$asset" || fail 'macOS release signature validation failed.'
     fi
     mkdir -p -- "$install_directory" || fail 'Cannot create installation directory; no sudo is used.'
+    say "installing to $target"
+    existing=''
+    if [ -e "$target" ]; then
+        existing='update'
+    fi
     staging_file=$(mktemp "$install_directory/.docket-install.XXXXXXXX") || fail 'Cannot stage the executable in the destination directory.'
     cat "$temporary_directory/$asset" > "$staging_file" || fail 'Cannot copy the verified executable.'
     chmod 755 "$staging_file" || fail 'Cannot set executable permissions.'
@@ -144,9 +185,17 @@ main() {
     fi
     [ -f "$target" ] && [ ! -L "$target" ] || fail 'Destination changed during installation; inspect it before retrying.'
     staging_file=''
-    printf 'Installed Docket (%s) to %s\n' "$version" "$target"
+    if [ "$existing" = update ]; then
+        printf 'Updated Docket %s at %s (previous binary replaced)\n' "$resolved_version" "$target"
+    else
+        printf 'Installed Docket %s to %s\n' "$resolved_version" "$target"
+    fi
     case ":${PATH:-}:" in *":$install_directory:"*) ;; *) printf 'Add %s to your PATH.\n' "$install_directory" ;; esac
-    printf 'No service was started or restarted. Run docket --help to get started.\n'
+    if [ "$existing" = update ]; then
+        printf 'A running service keeps the old binary until you restart it.\n'
+    else
+        printf 'No service was started or restarted. Run docket --help to get started.\n'
+    fi
 }
 
 # Define the complete installer before running it, so a truncated piped download cannot run a partial body.

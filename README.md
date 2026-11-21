@@ -26,7 +26,7 @@ Download and run the checksum-verifying installer:
 curl -fsSL https://github.com/dastagirS/docket/raw/master/install.sh | sh
 ```
 
-Installs to `~/.local/bin`. No sudo, profile edits, or service changes.
+Installs to `~/.local/bin`, and re-running it updates that copy in place. No sudo, profile edits, or service changes. Set `DOCKET_INSTALL_DIR` to update a service install.
 
 *Requires a published release. [Build from source](docs/OPERATIONS.md), or see [platform support and pinned installs](docs/RELEASING.md).*
 

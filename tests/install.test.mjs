@@ -73,6 +73,7 @@ process.exit(result.status??1);
     requests.push(request.url);
     if(responseMode==="redirect") { response.writeHead(302,{Location:request.url}); response.end(); return; }
     if(responseMode==="oversized") { response.writeHead(200,{"Content-Length":manifestBytesMax+1}); response.end(); return; }
+    if(responseMode==="tagged") { response.setHeader("Location","https://github.com/dastagirS/docket/releases/download/v0.0.8/SHA256SUMS"); }
     const body = request.url.endsWith("/SHA256SUMS") ? manifest : request.url.endsWith(`/${releaseAsset}`) ? payload : null;
     if (body === null) { response.writeHead(404); response.end(); return; }
     response.writeHead(200, { "Content-Length": Buffer.byteLength(body), "Content-Type": "application/octet-stream" });
@@ -131,6 +132,26 @@ test("installer latest and pinned releases atomically replace only the target an
       await assert.rejects(stat(join(fixture.directory,"data")),{code:"ENOENT"});
     } finally { if(previous) await previous.close(); await fixture.close(); }
   }
+});
+
+test("installer reports the resolved version and says whether it installed or updated", { timeout: 60000 }, async () => {
+  const payload = await readFile(binary);
+  const fixture = await fixtureFor(payload, undefined, "tagged");
+  try {
+    const first = await runInstaller(fixture);
+    assert.equal(first.code, 0, first.stderr);
+    assert.match(first.stdout, /^Installed Docket v0\.0\.8 to /m, "A fresh install must name the resolved tag");
+    assert.match(first.stderr, /downloading release metadata/);
+    assert.match(first.stderr, /downloading docket-/);
+    assert.match(first.stderr, /verifying SHA-256 and executable format/);
+    assert.match(first.stderr, /installing to /);
+    assert.doesNotMatch(first.stdout, /Updated/, "A first install is not an update");
+    const second = await runInstaller(fixture);
+    assert.equal(second.code, 0, second.stderr);
+    assert.match(second.stdout, /^Updated Docket v0\.0\.8 at .*previous binary replaced/m, "An existing binary must be reported as replaced");
+    assert.match(second.stdout, /keeps the old binary until you restart it/, "An update must warn that a running service keeps the old binary");
+    assert.equal(fixture.requests.length, 4, "Two downloads per run, no extra resolution request");
+  } finally { await fixture.close(); }
 });
 
 test("installer rejects corrupt, missing, duplicate, malformed checksums and non-ELF assets without replacing existing installs", { timeout: 60000 }, async () => {
