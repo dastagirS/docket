@@ -231,6 +231,58 @@ isolatedTest("CLI attachments: upload a PNG, list it, fetch its bytes, and delet
   }
 });
 
+isolatedTest("CLI doctor prints prose on a terminal and JSON when piped or with --json", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-doctor-"));
+  const server = await startServer(directory);
+  const script = `
+import json, os, pty, select, subprocess, sys, time
+binary, origin = sys.argv[1], sys.argv[2]
+def run(extra, terminal):
+    command = [binary, "doctor", "--server", origin, *extra]
+    if not terminal:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        return {"code": result.returncode, "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}
+    master, slave = pty.openpty()
+    try:
+        process = subprocess.Popen(command, stdout=slave, stderr=subprocess.PIPE)
+        chunks = []
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                continue
+            if process.poll() is not None:
+                break
+        code = process.wait(timeout=10)
+        return {"code": code, "stdout": b"".join(chunks).decode(), "stderr": process.stderr.read().decode()}
+    finally:
+        os.close(slave)
+        os.close(master)
+print(json.dumps({"terminal": run([], True), "pipe": run([], False), "forced": run(["--json"], True)}))
+`;
+  try {
+    const { stdout } = await execute("python3", ["-c", script, binary, server.origin], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax, env: { ...process.env, HOME: homeContext.getStore(), DOCKET_ACTOR: "" } });
+    const results = JSON.parse(stdout);
+    assert.equal(results.terminal.code, 0, results.terminal.stderr);
+    // The terminal line discipline rewrites line feeds, so compare after normalizing them.
+    assert.equal(results.terminal.stdout.replace(/\r\n/g, "\n"), "Docket is reachable and healthy.\n");
+    assert.ok(!results.terminal.stdout.includes("{"), "A terminal must not receive JSON results");
+    assert.equal(results.pipe.code, 0, results.pipe.stderr);
+    assert.equal(JSON.parse(results.pipe.stdout).status, "ok");
+    assert.equal(results.forced.code, 0, results.forced.stderr);
+    assert.equal(JSON.parse(results.forced.stdout).status, "ok", "--json must force machine-readable results");
+  } finally {
+    try { if (server) await stopServer(server.child); } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
 isolatedTest("CLI help and invalid/unavailable requests never create a local database", { timeout: 30000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "docket-cli-no-database-"));
   try {

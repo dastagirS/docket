@@ -155,6 +155,12 @@ func executeUpdate(arguments []string, output, diagnostics io.Writer) int {
 	if err != nil {
 		return emitFailure(diagnostics, err)
 	}
+	if interactiveOutput(output, arguments) {
+		if _, err := io.WriteString(output, updateSummary(result)); err != nil {
+			return emitFailure(diagnostics, &cliFailure{Exit: exitFailure, Code: "output_error", Message: "Cannot write update result"})
+		}
+		return 0
+	}
 	if err := json.NewEncoder(output).Encode(result); err != nil {
 		if result.Status == "updated" {
 			return emitFailure(diagnostics, &cliFailure{Exit: exitUncertain, Code: "outcome_unknown", Message: "Executable was updated but output failed; inspect docket version before retrying", OutcomeUnknown: true})
@@ -162,6 +168,15 @@ func executeUpdate(arguments []string, output, diagnostics io.Writer) int {
 		return emitFailure(diagnostics, &cliFailure{Exit: exitFailure, Code: "output_error", Message: "Cannot write update result"})
 	}
 	return 0
+}
+
+// updateSummary is the terminal form of the update result: one line about what happened,
+// plus the restart hint that matters for a service install.
+func updateSummary(result updateResult) string {
+	if result.Status == "updated" {
+		return fmt.Sprintf("Updated %s to %s at %s. Restart a running service to load it.\n", result.CurrentVersion, result.LatestVersion, result.Executable)
+	}
+	return fmt.Sprintf("Already on %s, the latest release. Nothing to do.\n", result.CurrentVersion)
 }
 
 func (updater selfUpdater) download(ctx context.Context, location string, target io.Writer, bytesMax int64) (int64, error) {

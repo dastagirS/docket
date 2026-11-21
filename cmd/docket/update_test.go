@@ -681,3 +681,16 @@ func TestUpdatePlatformSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateSummaryWording(t *testing.T) {
+	updated := updateSummary(updateResult{Status: "updated", CurrentVersion: "v0.0.7", LatestVersion: "v0.0.8", Executable: "/opt/docket"})
+	if updated != "Updated v0.0.7 to v0.0.8 at /opt/docket. Restart a running service to load it.\n" {
+		t.Fatalf("unexpected updated summary: %q", updated)
+	}
+	// A service keeps running the old inode until restarted, so "nothing to do" must not
+	// claim the running process is already current.
+	current := updateSummary(updateResult{Status: "up_to_date", CurrentVersion: "v0.0.8", LatestVersion: "v0.0.8", Executable: "/opt/docket"})
+	if current != "Already on v0.0.8, the latest release. Nothing to do.\n" {
+		t.Fatalf("unexpected current summary: %q", current)
+	}
+}

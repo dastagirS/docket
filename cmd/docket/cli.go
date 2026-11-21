@@ -135,6 +135,11 @@ func execute(arguments []string, input io.Reader, output, diagnostics io.Writer)
 	if err != nil {
 		return emitFailure(diagnostics, err)
 	}
+	if command.path == "/healthz" && interactiveOutput(output, arguments) {
+		if summary, ok := doctorSummary(payload); ok {
+			payload = []byte(summary)
+		}
+	}
 	if _, err := output.Write(payload); err != nil {
 		if command.method != http.MethodGet {
 			return emitFailure(diagnostics, &cliFailure{Exit: exitUncertain, Code: "outcome_unknown", Message: "Write result could not reach stdout. Read the record before retrying.", OutcomeUnknown: true})
@@ -146,6 +151,30 @@ func execute(arguments []string, input io.Reader, output, diagnostics io.Writer)
 
 // jsonDiagnostics hides the concrete file so failures stay machine-readable even on a terminal.
 type jsonDiagnostics struct{ io.Writer }
+
+// interactiveOutput reports whether a person is reading stdout: the few human-facing
+// commands print prose there, while pipes, redirects, and --json keep the JSON contract.
+func interactiveOutput(output io.Writer, arguments []string) bool {
+	if slices.Contains(arguments, "--json") || slices.Contains(arguments, "--json=true") {
+		return false
+	}
+	file, ok := output.(*os.File)
+	if !ok {
+		return false
+	}
+	attached, err := terminalAttached(file)
+	return err == nil && attached
+}
+
+func doctorSummary(payload []byte) (string, bool) {
+	var health struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(payload, &health) != nil || health.Status != "ok" {
+		return "", false
+	}
+	return "Docket is reachable and healthy.\n", true
+}
 
 func emitFailure(output io.Writer, err error) int {
 	failure := &cliFailure{Exit: exitUsage, Code: "usage", Message: err.Error()}
