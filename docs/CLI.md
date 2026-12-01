@@ -130,6 +130,7 @@ These commands do not parse server configuration, contact HTTP, or open SQLite. 
 | `attachment delete TICKET --project ID` | Remove `--attachment ID`; no `--version` needed |
 | `events list --project ID` | Read one page of durable project events |
 | `migrate ownership` | Turn legacy local Pi claims into server-side ticket ownership |
+| `mcp` | Serve the same operations to an MCP client over stdio |
 | `serve` | Server/backup mode; see `docket serve --help` |
 
 Use the specific command's `--help` to discover flags. IDs are positive numeric IDs, not project keys or ticket references. Ticket/comment/event commands require either explicit `--project` or a folder binding in the home registry. Existing-record mutations still require explicit `--version`.
@@ -154,6 +155,14 @@ docket ticket update 12 --project 3 --version 9 --assignee ''
 docket ticket archive 12 --project 3 --version 10
 docket ticket restore 12 --project 3 --version 11
 ```
+
+## MCP server
+
+`docket mcp` exposes projects, tickets, comments, history, events, and image uploads as MCP tools
+over stdio, for OpenCode, Claude Code, and other MCP clients. It is API-backed like every other
+client command, resolves project scope from `project_id`, `--project`, or the folder binding, and
+scopes tickets it creates to `DOCKET_SESSION` so ownership follows the owning session. See
+[docs/INTEGRATIONS.md](INTEGRATIONS.md) for the client configuration.
 
 ## Images
 

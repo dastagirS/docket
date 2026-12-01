@@ -30,6 +30,8 @@ Installs to `~/.local/bin`, and re-running it updates that copy in place. No sud
 
 *Requires a published release. [Build from source](docs/OPERATIONS.md), or see [platform support and pinned installs](docs/RELEASING.md).*
 
+Agents connect through `docket mcp` (OpenCode, Claude Code, any MCP client) or the CLI; see [agent integrations](docs/INTEGRATIONS.md).
+
 ## Quickstart
 
 **1. Start Docket** — skip this if the service is already running.

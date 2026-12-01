@@ -38,6 +38,7 @@ Usage:
   docket attachment list|add TICKET [--project PROJECT] [options]
   docket events list [--project PROJECT] [options]
   docket migrate ownership [--from FILE] [--dry-run] [options]
+  docket mcp [options]            serve Docket to an MCP client over stdio
   docket serve [server options]
 
 Client results are JSON on stdout. Errors are readable lines on a terminal and JSON on stderr
@@ -74,6 +75,9 @@ func execute(arguments []string, input io.Reader, output, diagnostics io.Writer)
 	}
 	if arguments[0] == "update" {
 		return executeUpdate(arguments[1:], output, diagnostics)
+	}
+	if arguments[0] == "mcp" {
+		return executeMCP(arguments[1:], output, diagnostics)
 	}
 	if arguments[0] == "migrate" {
 		return executeMigrate(arguments[1:], output, diagnostics)
