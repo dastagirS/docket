@@ -286,6 +286,9 @@ dialog::backdrop{background:#0008;backdrop-filter:blur(3px)}
 .subticket-title{flex:1;min-width:0;overflow-wrap:anywhere;font-size:12px}
 .subticket-status{font-size:10px;color:var(--muted);max-width:30%;overflow-wrap:anywhere}
 #discussion{margin-top:30px;border-top:1px solid var(--border);padding-top:25px}
+.owner-chip{font-size:9px;letter-spacing:.3px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;color:var(--muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.owner-chip.scoped{border-color:#6d5a2f;color:#e3c98a;background:#241f16}
+.owner-field{margin-top:-8px}
 .section-heading{margin-bottom:23px}
 .section-heading span{font-size:10px}
 .comment{border-bottom:1px solid var(--border);padding-bottom:17px;margin-bottom:17px}

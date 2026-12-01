@@ -24,6 +24,7 @@ export interface Project {
   created_at: string;
   archived: boolean;
 }
+export type OwnerMode = "open" | "scoped";
 export interface Ticket {
   id: number;
   project_id: number;
@@ -37,6 +38,8 @@ export interface Ticket {
   assignee: string;
   parent_id: number | null;
   labels: string[];
+  owner_mode: OwnerMode;
+  owner_session: string;
 }
 export interface Comment {
   id: number;
@@ -109,7 +112,9 @@ export function readProject(value: unknown): Project {
 export function readTicket(value: unknown): Ticket {
   const item = record(value);
   if (typeof item.archived !== "boolean") throw new Error("Invalid ticket archive state");
-  return { id: integer(item.id), project_id: integer(item.project_id), title: text(item.title), description: text(item.description), status: text(item.status), version: integer(item.version), created_at: text(item.created_at), updated_at: text(item.updated_at), archived: item.archived, assignee: text(item.assignee), parent_id: item.parent_id === null ? null : integer(item.parent_id), labels: labelList(item.labels, TICKET_LABELS_MAX) };
+  const ownerMode = text(item.owner_mode);
+  if (ownerMode !== "open" && ownerMode !== "scoped") throw new Error("Invalid ticket ownership mode");
+  return { id: integer(item.id), project_id: integer(item.project_id), title: text(item.title), description: text(item.description), status: text(item.status), version: integer(item.version), created_at: text(item.created_at), updated_at: text(item.updated_at), archived: item.archived, assignee: text(item.assignee), parent_id: item.parent_id === null ? null : integer(item.parent_id), labels: labelList(item.labels, TICKET_LABELS_MAX), owner_mode: ownerMode, owner_session: text(item.owner_session) };
 }
 export function readAttachment(value: unknown): Attachment {
   const item = record(value);
@@ -136,8 +141,21 @@ export function readPage<T>(read: (value: unknown) => T): (value: unknown) => Pa
     return { items: page.items.map(read), next_cursor: integer(page.next_cursor, 0) };
   };
 }
+// The browser is a session too: scoped tickets name it, so its edits are attributable.
+const SESSION_KEY = "docket.ui.session";
+export function sessionLabel(): string {
+  try {
+    const stored = localStorage.getItem(SESSION_KEY);
+    if (stored) return stored;
+    const created = `ui/${crypto.randomUUID()}`;
+    localStorage.setItem(SESSION_KEY, created);
+    return created;
+  } catch {
+    return "ui/ephemeral";
+  }
+}
 export async function api<T>(path: string, options: RequestInit, read: (value: unknown) => T): Promise<T> {
-  const response = await fetch(path, { ...options, headers: { "Content-Type": "application/json", ...options.headers }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), credentials: "omit" });
+  const response = await fetch(path, { ...options, headers: { "Content-Type": "application/json", "X-Docket-Session": sessionLabel(), ...options.headers }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), credentials: "omit" });
   let value: unknown;
   try { value = await response.json(); } catch { throw new Error("Unexpected server response. Reload to check whether your change was saved."); }
   if (!response.ok) {
@@ -153,4 +171,5 @@ export function attachmentsPath(projectID: number, ticketID: number): string { r
 export function uploadAttachment(projectID: number, ticketID: number, file: File): Promise<Attachment> {
   return api(`${attachmentsPath(projectID, ticketID)}?filename=${encodeURIComponent(file.name || "image")}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file }, readAttachment);
 }
+export function ownerPath(projectID: number, ticketID: number): string { return `${ticketPath(projectID, ticketID)}/owner`; }
 export function dateLabel(value: string): string { return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }); }

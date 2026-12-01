@@ -2,7 +2,7 @@
   import { onDestroy, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { renderDescription } from "./markdown";
-  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, LABELS_MAX, LABEL_BYTES_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, labelProblem, normalizeLabel, projectPath, ticketPath, uploadAttachment, readProject, readTicket, readPage, readAttachment, readComment, readEvent, readCommentResult, dateLabel, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
+  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, LABELS_MAX, LABEL_BYTES_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, labelProblem, normalizeLabel, ownerPath, projectPath, sessionLabel, ticketPath, uploadAttachment, readProject, readTicket, readPage, readAttachment, readComment, readEvent, readCommentResult, dateLabel, type OwnerMode, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
 
   export let onsaved: (projectID: number) => Promise<void>;
   export let onlabelschanged: (project: Project) => Promise<void>;
@@ -31,6 +31,7 @@
   let labelError = "";
   let labelEditing = false;
   let labelAdding = false;
+  let ownershipSaving = false;
   let parentID: number | null = null;
   let subtickets: Ticket[] = [];
   let subticketsArchived = false;
@@ -50,7 +51,7 @@
   let reload = false;
   let generation = 0;
   let observedVersion = 0;
-  const descriptions: Record<string, string> = { "ticket.created": "created this ticket", "ticket.updated": "updated this ticket", "comment.created": "added a comment", "attachment.created": "attached an image", "attachment.deleted": "removed an image" };
+  const descriptions: Record<string, string> = { "ticket.created": "created this ticket", "ticket.updated": "updated this ticket", "ticket.owner_changed": "changed ticket ownership", "comment.created": "added a comment", "attachment.created": "attached an image", "attachment.deleted": "removed an image" };
 
   export function close(): boolean {
     if (pending) return false;
@@ -324,6 +325,23 @@
     await tick();
     descriptionInput.focus();
   }
+  // A ticket filed from the browser starts open, so agents are not locked out of it; scoping
+  // is the explicit action below.
+  async function setOwnership(mode: OwnerMode): Promise<void> {
+    if (pending || ownershipSaving || !project || !ticket) return;
+    if (dirty) { ticketError = "Save or discard your ticket edits before changing ownership."; return; }
+    ownershipSaving = true;
+    ticketError = "";
+    try {
+      const saved = await api(ownerPath(project.id, ticket.id), { method: "PATCH", headers: { "If-Match": `"${ticket.version}"` }, body: JSON.stringify({ mode, session: mode === "scoped" ? sessionLabel() : "" }) }, readTicket);
+      ticket = saved;
+      observedVersion = saved.version;
+      reload = false;
+      await loadHistory(false, history.length);
+      notify(mode === "scoped" ? `Ticket scoped to ${saved.owner_session}.` : "Ticket opened to every session.");
+    } catch (failure) { ticketError = failureMessage(failure); }
+    finally { ownershipSaving = false; }
+  }
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (pending || !project) return;
@@ -332,7 +350,8 @@
     ticketError = "";
     try {
       const editing = ticket !== null;
-      const saved = await api(ticket ? ticketPath(selected.id, ticket.id) : `${projectPath(selected.id)}/tickets`, { method: ticket ? "PATCH" : "POST", headers: ticket ? { "If-Match": `"${ticket.version}"` } : {}, body: JSON.stringify({ title, description, status, assignee, labels, ...(!ticket ? { parent_id: parentID } : {}) }) }, readTicket);
+      const headers: Record<string, string> = ticket ? { "If-Match": `"${ticket.version}"` } : { "X-Docket-Session": "" };
+      const saved = await api(ticket ? ticketPath(selected.id, ticket.id) : `${projectPath(selected.id)}/tickets`, { method: ticket ? "PATCH" : "POST", headers, body: JSON.stringify({ title, description, status, assignee, labels, ...(!ticket ? { parent_id: parentID } : {}) }) }, readTicket);
       ticket = saved;
       assignee = saved.assignee;
       descriptionEditing = false;
@@ -390,7 +409,7 @@
 
 <svelte:window onbeforeunload={beforeunload} />
 <dialog id="ticket-dialog" class="ticket-dialog" bind:this={dialog} oncancel={(event) => { event.preventDefault(); close(); }}>
-  <div class="ticket-top"><span id="ticket-reference" class="mono muted">{ticket && project ? `${project.key}-${ticket.id}` : "NEW TICKET"}</span><div class="ticket-top-actions"><button id="archive-ticket" class="quiet" hidden={!ticket} disabled={pending} onclick={() => run(toggleArchive)}><Icon name={ticket?.archived ? "restore" : "archive"} />{ticket?.archived ? "Restore" : "Archive"}</button><button id="close-ticket" class="icon-button" aria-label="Close ticket" disabled={pending} onclick={close}><Icon name="close" /></button></div></div>
+  <div class="ticket-top"><span id="ticket-reference" class="mono muted">{ticket && project ? `${project.key}-${ticket.id}` : "NEW TICKET"}</span>{#if ticket}<span id="ticket-owner" class="owner-chip" class:scoped={ticket.owner_mode === "scoped"} title={ticket.owner_mode === "scoped" ? `Only ${ticket.owner_session} may edit this ticket` : "Any session may edit this ticket"}>{ticket.owner_mode === "scoped" ? `Scoped · ${ticket.owner_session}` : "Open"}</span>{/if}<div class="ticket-top-actions"><button id="archive-ticket" class="quiet" hidden={!ticket} disabled={pending} onclick={() => run(toggleArchive)}><Icon name={ticket?.archived ? "restore" : "archive"} />{ticket?.archived ? "Restore" : "Archive"}</button><button id="close-ticket" class="icon-button" aria-label="Close ticket" disabled={pending} onclick={close}><Icon name="close" /></button></div></div>
   <div class="ticket-body" id="ticket-body">
   <p id="ticket-archived-banner" class="archived-banner" hidden={!ticket?.archived}><Icon name="archive" /> Archived ticket. Its description, comments, and history are retained.</p>
   {#if parentID !== null && project}
@@ -418,6 +437,18 @@
       {/if}
       {#if labelError}<p id="ticket-label-error" class="form-error" role="alert">{labelError}</p>{/if}
       <small id="ticket-label-help">{project?.labels.length ? `Pick from this project's labels (up to ${TICKET_LABELS_MAX}). A label added here becomes available on every ticket.` : "No labels yet. Add one here and it becomes available on every ticket in this project."}</small>
+    </div>
+    <div class="label-field owner-field">
+      <span class="field-label" id="ticket-ownership-label">Ownership</span>
+      {#if ticket}
+        <div class="label-picker" role="group" aria-labelledby="ticket-ownership-label">
+          <button type="button" id="owner-open" class="label-chip selectable" class:selected={ticket.owner_mode === "open"} aria-pressed={ticket.owner_mode === "open"} disabled={pending || ownershipSaving || dirty} onclick={() => run(() => setOwnership("open"))}>Open to every session</button>
+          <button type="button" id="owner-scoped" class="label-chip selectable" class:selected={ticket.owner_mode === "scoped"} aria-pressed={ticket.owner_mode === "scoped"} disabled={pending || ownershipSaving || dirty} onclick={() => run(() => setOwnership("scoped"))}>Scope to this browser</button>
+        </div>
+        <small id="ticket-ownership-help">{ticket.owner_mode === "scoped" ? `Scoped to ${ticket.owner_session}. Only that session may edit; scoping again takes it over.` : "Any session may edit this ticket. Scope it here to lock edits to this browser."}</small>
+      {:else}
+        <small class="muted">New tickets are open. Save it first, then scope it to a session.</small>
+      {/if}
     </div>
     <div class="description-field">
       <label id="description-label" for="ticket-description">Description</label>

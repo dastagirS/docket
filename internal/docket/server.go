@@ -63,6 +63,7 @@ func NewServer(store *Store, publicURL string) (http.Handler, error) {
 	mux.HandleFunc("POST /api/projects/{project}/tickets", server.createTicket)
 	mux.HandleFunc("GET /api/projects/{project}/tickets/{ticket}", server.ticket)
 	mux.HandleFunc("PATCH /api/projects/{project}/tickets/{ticket}", server.updateTicket)
+	mux.HandleFunc("PATCH /api/projects/{project}/tickets/{ticket}/owner", server.updateTicketOwner)
 	mux.HandleFunc("GET /api/projects/{project}/tickets/{ticket}/comments", server.comments)
 	mux.HandleFunc("POST /api/projects/{project}/tickets/{ticket}/comments", server.createComment)
 	mux.HandleFunc("GET /api/projects/{project}/tickets/{ticket}/attachments", server.attachments)
@@ -242,6 +243,41 @@ func actor(request *http.Request) (string, error) {
 		return "", &problem{400, "Invalid actor label"}
 	}
 	return value, nil
+}
+
+// session returns the caller-supplied session label used for ticket ownership. It is
+// coordination, not authentication: anyone who can reach the server can send any value,
+// exactly like X-Docket-Actor. An absent label means an unscoped caller.
+func session(request *http.Request) (string, error) {
+	value := strings.TrimSpace(request.Header.Get("X-Docket-Session"))
+	if value == "" {
+		return "", nil
+	}
+	if !validSession(value) {
+		return "", &problem{400, "Session label must be 1-100 bytes and contain no control characters"}
+	}
+	return value, nil
+}
+
+func validSession(value string) bool {
+	if !validText(value, SessionBytesMax, true) {
+		return false
+	}
+	for _, character := range value {
+		if unicode.IsControl(character) {
+			return false
+		}
+	}
+	return true
+}
+
+// Scoped tickets name their owner in the refusal so the caller knows who to ask.
+func ownerLocked(ticket Ticket) error {
+	owner := ticket.OwnerSession
+	if owner == "" {
+		owner = "another session"
+	}
+	return &problem{409, fmt.Sprintf("Ticket is scoped to %s; change its owner from the web UI", owner)}
 }
 
 func expectedVersion(request *http.Request) (int64, error) {
@@ -686,6 +722,15 @@ func (server *Server) createTicket(writer http.ResponseWriter, request *http.Req
 		server.fail(writer, err)
 		return
 	}
+	caller, err := session(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	ownerMode := "open"
+	if caller != "" {
+		ownerMode = "scoped"
+	}
 	value, err := server.store.mutate(request.Context(), projectID, nil, "ticket.created", label, func(transaction *sql.Tx) (any, error) {
 		project, err := readProject(transaction.QueryRowContext(request.Context(), "SELECT "+projectColumns+" FROM projects WHERE id=?", projectID))
 		if err != nil {
@@ -734,12 +779,12 @@ func (server *Server) createTicket(writer http.ResponseWriter, request *http.Req
 			return nil, err
 		}
 		createdAt := time.Now().UTC().Format(time.RFC3339Nano)
-		result, err := transaction.ExecContext(request.Context(), "INSERT INTO tickets(project_id,title,description,status,created_at,updated_at,assignee,parent_id,labels) VALUES(?,?,?,?,?,?,?,?,?)", projectID, strings.TrimSpace(*input.Title), description, status, createdAt, createdAt, assignee, parentID, string(storedLabels))
+		result, err := transaction.ExecContext(request.Context(), "INSERT INTO tickets(project_id,title,description,status,created_at,updated_at,assignee,parent_id,labels,owner_mode,owner_session) VALUES(?,?,?,?,?,?,?,?,?,?,?)", projectID, strings.TrimSpace(*input.Title), description, status, createdAt, createdAt, assignee, parentID, string(storedLabels), ownerMode, caller)
 		if err != nil {
 			return nil, err
 		}
 		id, err := result.LastInsertId()
-		return Ticket{ID: id, ProjectID: projectID, Title: strings.TrimSpace(*input.Title), Description: description, Status: status, Version: 1, CreatedAt: createdAt, UpdatedAt: createdAt, Assignee: assignee, ParentID: parentID, Labels: labels}, err
+		return Ticket{ID: id, ProjectID: projectID, Title: strings.TrimSpace(*input.Title), Description: description, Status: status, Version: 1, CreatedAt: createdAt, UpdatedAt: createdAt, Assignee: assignee, ParentID: parentID, Labels: labels, OwnerMode: ownerMode, OwnerSession: caller}, err
 	})
 	if err != nil {
 		server.fail(writer, err)
@@ -781,6 +826,11 @@ func (server *Server) updateTicket(writer http.ResponseWriter, request *http.Req
 		server.fail(writer, err)
 		return
 	}
+	caller, err := session(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
 	value, err := server.store.mutate(request.Context(), projectID, &ticketID, "ticket.updated", label, func(transaction *sql.Tx) (any, error) {
 		ticket, err := readTicket(transaction.QueryRowContext(request.Context(), "SELECT "+ticketColumns+" FROM tickets WHERE project_id=? AND id=?", projectID, ticketID))
 		if err != nil {
@@ -788,6 +838,9 @@ func (server *Server) updateTicket(writer http.ResponseWriter, request *http.Req
 		}
 		if ticket.Version != version {
 			return nil, conflict
+		}
+		if ticket.OwnerMode == "scoped" && ticket.OwnerSession != caller {
+			return nil, ownerLocked(ticket)
 		}
 		if input.Title != nil {
 			ticket.Title = strings.TrimSpace(*input.Title)
@@ -826,6 +879,68 @@ func (server *Server) updateTicket(writer http.ResponseWriter, request *http.Req
 			return nil, err
 		}
 		_, err = transaction.ExecContext(request.Context(), "UPDATE tickets SET title=?,description=?,status=?,version=?,updated_at=?,archived=?,assignee=?,labels=? WHERE project_id=? AND id=?", ticket.Title, ticket.Description, ticket.Status, ticket.Version, ticket.UpdatedAt, ticket.Archived, ticket.Assignee, string(storedLabels), projectID, ticketID)
+		return ticket, err
+	})
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	server.send(writer, 200, value)
+}
+
+// updateTicketOwner is the human override: it is deliberately not gated by the scoped
+// owner, because the point of the switch is to unlock a ticket whose session is gone.
+// Like every endpoint it is unauthenticated; clients are expected to use it from the UI.
+func (server *Server) updateTicketOwner(writer http.ResponseWriter, request *http.Request) {
+	projectID, ticketID, err := identifiers(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	version, err := expectedVersion(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	var input struct {
+		Mode    string `json:"mode"`
+		Session string `json:"session"`
+	}
+	if err := decode(writer, request, &input); err != nil {
+		server.fail(writer, err)
+		return
+	}
+	mode := strings.TrimSpace(input.Mode)
+	if mode != "open" && mode != "scoped" {
+		server.fail(writer, &problem{400, "Ownership mode must be open or scoped"})
+		return
+	}
+	owner := strings.TrimSpace(input.Session)
+	if mode == "scoped" && !validSession(owner) {
+		server.fail(writer, &problem{400, "Scoped ownership needs a session label of 1-100 bytes"})
+		return
+	}
+	if mode == "open" {
+		owner = ""
+	}
+	label, err := actor(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	value, err := server.store.mutate(request.Context(), projectID, &ticketID, "ticket.owner_changed", label, func(transaction *sql.Tx) (any, error) {
+		ticket, err := readTicket(transaction.QueryRowContext(request.Context(), "SELECT "+ticketColumns+" FROM tickets WHERE project_id=? AND id=?", projectID, ticketID))
+		if err != nil {
+			return nil, err
+		}
+		if ticket.Version != version {
+			return nil, conflict
+		}
+		ticket.OwnerMode = mode
+		ticket.OwnerSession = owner
+		ticket.Version++
+		ticket.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		_, err = transaction.ExecContext(request.Context(), "UPDATE tickets SET owner_mode=?,owner_session=?,version=?,updated_at=? WHERE project_id=? AND id=?", ticket.OwnerMode, ticket.OwnerSession, ticket.Version, ticket.UpdatedAt, projectID, ticketID)
 		return ticket, err
 	})
 	if err != nil {

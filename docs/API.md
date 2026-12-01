@@ -14,6 +14,7 @@ JSON writes require `Content-Type: application/json`; unknown fields, trailing J
 | GET | `/api/projects/{project}/stats` | Ticket counts: `{total, active, archived}` |
 | GET, POST | `/api/projects/{project}/tickets` | List/create tickets |
 | GET, PATCH | `/api/projects/{project}/tickets/{ticket}` | Read/update ticket |
+| PATCH | `/api/projects/{project}/tickets/{ticket}/owner` | Switch ticket ownership between open and scoped |
 | GET, POST | `/api/projects/{project}/tickets/{ticket}/comments` | List/append comments |
 | GET, POST | `/api/projects/{project}/tickets/{ticket}/attachments` | List image metadata/upload one image |
 | GET, DELETE | `/api/projects/{project}/tickets/{ticket}/attachments/{attachment}` | Read image bytes/delete one image |
@@ -50,6 +51,14 @@ curl --data-binary @failure.png -H 'Content-Type: application/octet-stream' \
 Image bytes live inside the SQLite database, so one backup file stays complete. Uploads are the raw request body, not JSON: `Content-Type` is ignored and the type is derived from the bytes. PNG, JPEG, and GIF are accepted; SVG and HTML are rejected because they can carry script. Limits: 5 MiB per image, 8 per ticket, 12000 pixels per side, and a 512 MiB database cap that fails closed. `filename` is a display label only (1–120 bytes, no slashes or control characters); nothing is written to the filesystem.
 
 An upload returns `201` with `{id, project_id, ticket_id, filename, content_type, bytes, sha256, actor, created_at, url}` and records an `attachment.created` event. Uploading or deleting an image does **not** bump the ticket version: an image is content, not a state transition, so an open editor is not forced to reload. Deleting records `attachment.deleted` and returns `{deleted: true, attachment: {…}}`.
+
+### Ticket ownership
+
+`X-Docket-Session` is an optional label (1–100 bytes, no control characters) naming the caller's session. A ticket created with that header is `scoped` to it; a ticket created without it is `open`, which is what plain `curl` gets and what every pre-existing ticket became during the schema 6 migration. Tickets expose `owner_mode` (`open`|`scoped`) and `owner_session`.
+
+A `scoped` ticket can only be updated (`PATCH`, including archive/restore) by its owning session; anyone else gets `409` with the owner in the message. Comments and attachments stay open to every session, so a note never dead-ends. `PATCH …/owner` with `If-Match` switches the mode — this is the human override in the web UI, deliberately not gated by the current owner, because its purpose is to unlock a ticket whose session is gone. It accepts `{"mode":"open"}` or `{"mode":"scoped","session":"..."}` and records a `ticket.owner_changed` event.
+
+Ownership is coordination, not authentication: the header is caller-supplied and unverified, exactly like `X-Docket-Actor`. It stops your own sessions from colliding; it cannot stop anyone who can reach the port.
 
 `GET …/attachments/{attachment}` returns the bytes with the detected content type, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, max-age=31536000, immutable`, and an `ETag` equal to the SHA-256 digest; `If-None-Match` returns `304`. To embed an image in a description, write `![name](/api/projects/{project}/tickets/{ticket}/attachments/{attachment})`; any other image source renders as its escaped alt text.
 

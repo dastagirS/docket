@@ -36,9 +36,10 @@ const (
 	AttachmentsPerTicketMax = 8
 	AttachmentFilenameMax   = 120
 	AttachmentDimensionMax  = 12000
+	SessionBytesMax         = 100
 	databasePagesMax        = 131072 // 512 MiB at the required 4096-byte page size; never silently discard history.
 	queryTimeout            = 5 * time.Second
-	schemaVersion           = 5
+	schemaVersion           = 6
 )
 
 var defaultStatuses = []string{"To Do", "In Progress", "Blocked", "In Review", "Done"}
@@ -67,6 +68,9 @@ type Ticket struct {
 	Assignee    string   `json:"assignee"`
 	ParentID    *int64   `json:"parent_id"`
 	Labels      []string `json:"labels"`
+	// Ownership is coordination, not authentication: the session label is caller-supplied.
+	OwnerMode    string `json:"owner_mode"`
+	OwnerSession string `json:"owner_session"`
 }
 
 // Attachment metadata. Image bytes stay in the table but never travel in JSON or events.
@@ -229,6 +233,15 @@ CREATE INDEX attachments_ticket ON attachments(ticket_id, id);
 PRAGMA user_version=5;`); err != nil {
 			return err
 		}
+		version = 5
+	}
+	if version == 5 {
+		if _, err := transaction.ExecContext(ctx, `
+ALTER TABLE tickets ADD COLUMN owner_mode TEXT NOT NULL DEFAULT 'open' CHECK(owner_mode IN ('open','scoped'));
+ALTER TABLE tickets ADD COLUMN owner_session TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=6;`); err != nil {
+			return err
+		}
 		return transaction.Commit()
 	}
 	_, err = transaction.ExecContext(ctx, `
@@ -254,7 +267,9 @@ CREATE TABLE tickets (
  archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
  assignee TEXT NOT NULL DEFAULT '',
  parent_id INTEGER REFERENCES tickets(id) CHECK(parent_id > 0 AND parent_id <> id),
- labels TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(labels))
+ labels TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(labels)),
+ owner_mode TEXT NOT NULL DEFAULT 'open' CHECK(owner_mode IN ('open','scoped')),
+ owner_session TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX tickets_project ON tickets(project_id, id);
 CREATE INDEX tickets_parent ON tickets(project_id,parent_id,id);
@@ -290,7 +305,7 @@ CREATE TABLE attachments (
  created_at TEXT NOT NULL
 );
 CREATE INDEX attachments_ticket ON attachments(ticket_id, id);
-PRAGMA user_version=5;`)
+PRAGMA user_version=6;`)
 	if err != nil {
 		return err
 	}
@@ -373,7 +388,7 @@ func readProject(row rowReader) (Project, error) {
 func readTicket(row rowReader) (Ticket, error) {
 	var ticket Ticket
 	var labels string
-	err := row.Scan(&ticket.ID, &ticket.ProjectID, &ticket.Title, &ticket.Description, &ticket.Status, &ticket.Version, &ticket.CreatedAt, &ticket.UpdatedAt, &ticket.Archived, &ticket.Assignee, &ticket.ParentID, &labels)
+	err := row.Scan(&ticket.ID, &ticket.ProjectID, &ticket.Title, &ticket.Description, &ticket.Status, &ticket.Version, &ticket.CreatedAt, &ticket.UpdatedAt, &ticket.Archived, &ticket.Assignee, &ticket.ParentID, &labels, &ticket.OwnerMode, &ticket.OwnerSession)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ticket, notFound
 	}
@@ -389,7 +404,7 @@ func readTicket(row rowReader) (Ticket, error) {
 }
 
 const projectColumns = "id,name,key,statuses,labels,version,created_at,archived"
-const ticketColumns = "id,project_id,title,description,status,version,created_at,updated_at,archived,assignee,parent_id,labels"
+const ticketColumns = "id,project_id,title,description,status,version,created_at,updated_at,archived,assignee,parent_id,labels,owner_mode,owner_session"
 
 func validText(value string, maximum int, required bool) bool {
 	return utf8.ValidString(value) && len(value) <= maximum && !strings.ContainsRune(value, 0) && (!required || strings.TrimSpace(value) != "")

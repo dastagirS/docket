@@ -37,6 +37,7 @@ Usage:
   docket comment list|add TICKET [--project PROJECT] [options]
   docket attachment list|add TICKET [--project PROJECT] [options]
   docket events list [--project PROJECT] [options]
+  docket migrate ownership [--from FILE] [--dry-run] [options]
   docket serve [server options]
 
 Client results are JSON on stdout. Errors are readable lines on a terminal and JSON on stderr
@@ -73,6 +74,9 @@ func execute(arguments []string, input io.Reader, output, diagnostics io.Writer)
 	}
 	if arguments[0] == "update" {
 		return executeUpdate(arguments[1:], output, diagnostics)
+	}
+	if arguments[0] == "migrate" {
+		return executeMigrate(arguments[1:], output, diagnostics)
 	}
 	if arguments[0] == "version" || arguments[0] == "--version" {
 		if len(arguments) != 1 {
@@ -607,8 +611,10 @@ func registerClientFlags(flags *flag.FlagSet, command *apiCommand) {
 	flags.StringVar(&command.server, "server", server, "Docket HTTP origin (DOCKET_URL)")
 	flags.DurationVar(&command.timeout, "timeout", requestTimeoutDefault, "HTTP timeout (positive, at most 1m)")
 	flags.StringVar(&command.actor, "actor", os.Getenv("DOCKET_ACTOR"), "Attribution label, not authentication (DOCKET_ACTOR)")
+	flags.StringVar(&command.session, "session", os.Getenv("DOCKET_SESSION"), "Ownership label for scoped tickets; coordination, not authentication (DOCKET_SESSION)")
 	// Help must not echo environment values, which may accidentally contain credentials.
 	flags.Lookup("server").DefValue = serverDefault
 	flags.Lookup("actor").DefValue = ""
+	flags.Lookup("session").DefValue = ""
 	flags.Bool("json", true, "JSON output (always enabled)")
 }

@@ -53,6 +53,7 @@ type apiCommand struct {
 	mediaType string
 	version   int64
 	actor     string
+	session   string
 	timeout   time.Duration
 	binding   *folderBinding
 }
@@ -103,6 +104,9 @@ func (command apiCommand) requestOnce() ([]byte, error) {
 	request.Header.Set("Accept", "application/json")
 	if command.actor != "" {
 		request.Header.Set("X-Docket-Actor", command.actor)
+	}
+	if command.session != "" {
+		request.Header.Set("X-Docket-Session", command.session)
 	}
 	if command.version > 0 {
 		request.Header.Set("If-Match", strconv.Quote(strconv.FormatInt(command.version, 10)))

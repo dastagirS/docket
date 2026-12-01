@@ -1181,6 +1181,8 @@ test("subtickets: one level, main-board visibility, parent navigation, live chil
     await browser("open", `${server.origin}/projects/${project.id}`);
     await browser("wait", ".ticket-card");
     await browser("click", `[data-ticket-id="${parent.id}"]`);
+    // The dialog is taller than the viewport, so scroll the action into view before clicking.
+    await browser("eval", "document.getElementById('add-subticket').scrollIntoView({block:'center'}); true");
     await browser("click", "#add-subticket");
     await browser("wait", "#ticket-parent");
     assert.match(await browser("eval", "document.getElementById('ticket-parent').textContent"), new RegExp(`TREE-${parent.id}`));
@@ -1763,6 +1765,70 @@ test("ticket labels: add the first project label from the ticket dialog", { time
       await browser("eval", "document.getElementById('ticket-labels-label').scrollIntoView({block:'center'}); true");
       await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "ticket-label-add-390.png"));
     }
+  } finally {
+    try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("ownership: browser-created tickets stay open, scoping locks edits, and the human can reopen", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-owner-"));
+  const session = `docket-owner-${process.pid}`;
+  const server = await startServer(join(directory, "test.sqlite"));
+  const browser = async (...arguments_) => (await execute("agent-browser", ["--session", session, ...arguments_], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout;
+  const send = async (path, method, body, headers) => {
+    const response = await fetch(server.origin + path, { method, headers: { "Content-Type": "application/json", ...headers }, body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, value: await response.json().catch(() => ({})) };
+  };
+  try {
+    const project = await request(server.origin, "/api/projects", "POST", { name: "Owned", key: "OWN" });
+    await browser("open", `${server.origin}/projects/${project.id}`);
+    await browser("click", "#new-ticket");
+    await browser("fill", "#ticket-title", "Filed by the human");
+    await browser("click", "#save-ticket");
+    await browser("wait", "--fn", "document.querySelector('[data-ticket-id]') !== null");
+    const listed = await request(server.origin, `/api/projects/${project.id}/tickets`);
+    const ticket = listed.items[0];
+    assert.equal(ticket.owner_mode, "open", "A ticket filed in the browser must stay editable by agents");
+    assert.equal(ticket.owner_session, "");
+
+    await browser("click", `[data-ticket-id="${ticket.id}"]`);
+    await browser("wait", "--fn", "document.getElementById('owner-scoped') !== null");
+    assert.match(await browser("eval", "document.getElementById('ticket-owner').textContent.trim() === 'Open' ? 'PASS' : 'FAIL: ' + document.getElementById('ticket-owner').textContent"), /PASS/);
+    await browser("wait", "--fn", "!document.getElementById('owner-scoped').disabled");
+    await browser("click", "#owner-scoped");
+    await browser("wait", "--fn", "document.getElementById('ticket-owner').textContent.trim().startsWith('Scoped') || document.getElementById('ticket-error').textContent.length > 0");
+    assert.match(await browser("eval", "document.getElementById('ticket-error').textContent.length === 0 ? 'PASS' : document.getElementById('ticket-error').textContent"), /PASS/, "Scoping must not report an error");
+    const scoped = await request(server.origin, `/api/projects/${project.id}/tickets/${ticket.id}`);
+    assert.equal(scoped.owner_mode, "scoped");
+    assert.match(scoped.owner_session, /^ui\//, "Scoping names the browser session");
+    if (process.env.DOCKET_SCREENSHOTS) {
+      await mkdir(process.env.DOCKET_SCREENSHOTS, { recursive: true });
+      await browser("eval", "document.getElementById('ticket-ownership-label').scrollIntoView({block:'center'}); true");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "ownership-1440.png"));
+      await browser("set", "viewport", "390", "844");
+      await browser("eval", "document.getElementById('ticket-ownership-label').scrollIntoView({block:'center'}); true");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "ownership-390.png"));
+      await browser("set", "viewport", "1440", "900");
+    }
+    // Another session cannot edit; its refusal names the owner.
+    const foreign = await send(`/api/projects/${project.id}/tickets/${ticket.id}`, "PATCH", { status: "Done" }, { "If-Match": `"${scoped.version}"`, "X-Docket-Session": "pi/intruder" });
+    assert.equal(foreign.status, 409);
+    assert.match(foreign.value.error, /scoped to ui\//);
+    // Comments stay open so a foreign session can still record a note.
+    const note = await send(`/api/projects/${project.id}/tickets/${ticket.id}/comments`, "POST", { body: "Reviewed" }, { "If-Match": `"${scoped.version}"`, "X-Docket-Session": "pi/intruder" });
+    assert.equal(note.status, 201);
+    // The human reopens it, and the other session can edit again. Reopen the dialog first:
+    // the external comment moved the version, and ownership edits are version-checked.
+    await browser("click", "#close-ticket");
+    await browser("click", `[data-ticket-id="${ticket.id}"]`);
+    await browser("wait", "--fn", "document.getElementById('owner-open') !== null && !document.getElementById('owner-open').disabled");
+    await browser("click", "#owner-open");
+    await browser("wait", "--fn", "document.getElementById('ticket-owner').textContent.trim() === 'Open'");
+    const reopened = await request(server.origin, `/api/projects/${project.id}/tickets/${ticket.id}`);
+    assert.equal(reopened.owner_mode, "open");
+    assert.equal((await send(`/api/projects/${project.id}/tickets/${ticket.id}`, "PATCH", { status: "Done" }, { "If-Match": `"${reopened.version}"`, "X-Docket-Session": "pi/intruder" })).status, 200);
+    const history = await request(server.origin, `/api/projects/${project.id}/tickets/${ticket.id}/history`);
+    assert.ok(history.items.filter(item => item.kind === "ticket.owner_changed").length >= 2, "Ownership changes must be recorded");
   } finally {
     try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
   }

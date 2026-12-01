@@ -129,9 +129,12 @@ These commands do not parse server configuration, contact HTTP, or open SQLite. 
 | `attachment add TICKET --project ID` | Upload `--file` (or `-` for stdin), optional `--filename`; no `--version` needed |
 | `attachment delete TICKET --project ID` | Remove `--attachment ID`; no `--version` needed |
 | `events list --project ID` | Read one page of durable project events |
+| `migrate ownership` | Turn legacy local Pi claims into server-side ticket ownership |
 | `serve` | Server/backup mode; see `docket serve --help` |
 
 Use the specific command's `--help` to discover flags. IDs are positive numeric IDs, not project keys or ticket references. Ticket/comment/event commands require either explicit `--project` or a folder binding in the home registry. Existing-record mutations still require explicit `--version`.
+
+`--session` (or `DOCKET_SESSION`) names the calling session, which is what a scoped ticket checks before allowing an update; scoped tickets created elsewhere refuse other sessions with exit 4 and the owner named. Without it, writes only succeed on `open` tickets. `docket migrate ownership` reads the legacy Pi coordination database (default `~/.pi/agent/extensions/docket/docket/coordination.sqlite`, override with `--from`), scopes each claimed ticket to `pi/<session>`, and reports `migrated`, `already_scoped`, `conflict`, or `skipped` per ticket. It never overwrites a ticket another session already scoped; `--dry-run` previews. It is the one command that reads a local file as well as the API.
 
 All list/history commands accept `--after` and `--limit` (1–100). Each invocation retrieves one page, returning `next_cursor`; there is no hidden pagination, polling, acknowledgement, or cursor persistence. Ticket lists also accept `--q`, `--label`, `--parent`, and `--archived` (archived-only instead of active-only). Keep the same filters when advancing a cursor.
 

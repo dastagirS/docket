@@ -84,6 +84,10 @@ docket events list --project "$project_id" --server "$docket_url" --after "$curs
 
 New comments must be nonblank and at most 2,000 Unicode code points. Existing longer comments remain readable. A comment advances the ticket's version, returned as `ticket_version`. Event reads do not acknowledge anything or persist a cursor. They do not authorize work, start agents, or update the separate Pi integration's delivery/ownership state.
 
+## Ownership
+
+Tickets are `open` (any session may edit) or `scoped` to one session label. Pass `--session` (or set `DOCKET_SESSION`) on writes; a scoped ticket refuses other sessions with exit 4 and names its owner. Comments and attachments stay open to everyone. `docket migrate ownership [--from FILE] [--dry-run]` converts legacy local Pi claims into server-side ownership once, and never overwrites a ticket already scoped elsewhere.
+
 ## Images
 
 ```sh

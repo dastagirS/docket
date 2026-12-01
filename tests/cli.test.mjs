@@ -194,6 +194,52 @@ print(json.dumps({"terminal": run([], True), "pipe": run([], False), "forced": r
   assert.equal(JSON.parse(results.forced.stderr).error.code, "unavailable", "--json must force machine-readable diagnostics");
 });
 
+isolatedTest("CLI ownership: session-scoped writes and the legacy claims migration", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-owner-cli-"));
+  const server = await startServer(directory);
+  const command = async (arguments_, expected = 0) => {
+    const result = await cli([...arguments_, "--server", server.origin]);
+    assert.equal(result.code, expected, result.stderr);
+    return JSON.parse(expected ? result.stderr : result.stdout);
+  };
+  try {
+    const project = await command(["project", "create", "--name", "Owned", "--key", "OWN"]);
+    const scope = ["--project", String(project.id)];
+    const owned = await command(["ticket", "create", ...scope, "--title", "Alpha's ticket", "--session", "pi/alpha"]);
+    assert.equal(owned.owner_mode, "scoped");
+    assert.equal(owned.owner_session, "pi/alpha");
+    assert.match((await command(["ticket", "update", String(owned.id), ...scope, "--version", "1", "--status", "In Progress"], 4)).error.message, /scoped to pi\/alpha/);
+    assert.match((await command(["ticket", "update", String(owned.id), ...scope, "--version", "1", "--status", "In Progress", "--session", "pi/beta"], 4)).error.message, /scoped to pi\/alpha/);
+    const progressed = await command(["ticket", "update", String(owned.id), ...scope, "--version", "1", "--status", "In Progress", "--session", "pi/alpha"]);
+    assert.equal(progressed.status, "In Progress");
+    assert.equal((await command(["comment", "add", String(owned.id), ...scope, "--version", "2", "--body", "Noted by another session", "--session", "pi/beta"])).ticket_version, 3);
+    const open = await command(["ticket", "create", ...scope, "--title", "Open ticket"]);
+    assert.equal(open.owner_mode, "open");
+    assert.equal((await command(["ticket", "update", String(open.id), ...scope, "--version", "1", "--status", "Done", "--session", "pi/beta"])).status, "Done");
+
+    // A legacy Pi coordination database maps its claims onto server-side ownership.
+    const legacyPath = join(directory, "coordination.sqlite");
+    const { DatabaseSync } = await import("node:sqlite");
+    const legacy = new DatabaseSync(legacyPath);
+    legacy.exec("CREATE TABLE claims(project TEXT NOT NULL, ticket INTEGER NOT NULL, parent TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(project,ticket))");
+    legacy.prepare("INSERT INTO claims VALUES(?,?,?,?)").run(`${server.origin}/projects/${project.id}`, open.id, "legacy-session", "g");
+    legacy.close();
+    const planned = await command(["migrate", "ownership", "--from", legacyPath, "--dry-run"]);
+    assert.deepEqual(planned.counts, { planned: 1 });
+    assert.equal((await command(["ticket", "get", String(open.id), ...scope])).owner_mode, "open", "A dry run must not write");
+    const migrated = await command(["migrate", "ownership", "--from", legacyPath]);
+    assert.deepEqual(migrated.counts, { migrated: 1 });
+    const scoped = await command(["ticket", "get", String(open.id), ...scope]);
+    assert.equal(scoped.owner_mode, "scoped");
+    assert.equal(scoped.owner_session, "pi/legacy-session");
+    assert.deepEqual((await command(["migrate", "ownership", "--from", legacyPath])).counts, { already_scoped: 1 }, "Reruns must be idempotent");
+    assert.match((await command(["ticket", "update", String(open.id), ...scope, "--version", String(scoped.version), "--status", "To Do"], 4)).error.message, /scoped to pi\/legacy-session/);
+    assert.equal((await command(["migrate"], 2)).error.message, "Use docket migrate ownership [--from FILE] [--dry-run]");
+  } finally {
+    try { if (server) await stopServer(server.child); } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
 isolatedTest("CLI attachments: upload a PNG, list it, fetch its bytes, and delete it", { timeout: 60000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "docket-attachment-"));
   const server = await startServer(directory);
