@@ -143,8 +143,12 @@ func execute(arguments []string, input io.Reader, output, diagnostics io.Writer)
 	if err != nil {
 		return emitFailure(diagnostics, err)
 	}
-	if command.path == "/healthz" && interactiveOutput(output, arguments) {
-		if summary, ok := doctorSummary(payload); ok {
+	if interactiveOutput(output, arguments) {
+		if command.path == "/healthz" {
+			if summary, ok := doctorSummary(payload); ok {
+				payload = []byte(summary)
+			}
+		} else if summary, ok := writeSummary(command.method, command.path, payload); ok {
 			payload = []byte(summary)
 		}
 	}
@@ -182,6 +186,119 @@ func doctorSummary(payload []byte) (string, bool) {
 		return "", false
 	}
 	return "Docket is reachable and healthy.\n", true
+}
+
+// writeSummary renders one line for a write, so a shell does not get a wall of JSON. Piped
+// output keeps the full object: that is the machine contract.
+func writeSummary(method, path string, payload []byte) (string, bool) {
+	if method == http.MethodGet {
+		return "", false
+	}
+	switch {
+	case strings.HasSuffix(path, "/comments"):
+		var result struct {
+			Comment struct {
+				ID int64 `json:"id"`
+			} `json:"comment"`
+			TicketVersion int64 `json:"ticket_version"`
+			TicketID      int64 `json:"ticket_id"`
+		}
+		if json.Unmarshal(payload, &result) != nil || result.Comment.ID <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("Comment #%d on ticket #%d · ticket v%d\n", result.Comment.ID, commentTicketID(path), result.TicketVersion), true
+	case strings.Contains(path, "/attachments"):
+		var attachment struct {
+			ID       int64  `json:"id"`
+			Filename string `json:"filename"`
+			Bytes    int64  `json:"bytes"`
+			Deleted  bool   `json:"deleted"`
+		}
+		if json.Unmarshal(payload, &attachment) != nil {
+			return "", false
+		}
+		if attachment.Deleted {
+			return "Image deleted\n", true
+		}
+		if attachment.ID <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("Image #%d “%s” · %s\n", attachment.ID, terminalText(attachment.Filename, 60), byteLabel(attachment.Bytes)), true
+	case strings.Contains(path, "/tickets"):
+		return ticketLine(payload)
+	case strings.Contains(path, "/projects"):
+		var project struct {
+			ID      int64  `json:"id"`
+			Key     string `json:"key"`
+			Version int64  `json:"version"`
+		}
+		if json.Unmarshal(payload, &project) != nil || project.ID <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("Project %s #%d · v%d\n", terminalText(project.Key, 12), project.ID, project.Version), true
+	}
+	return "", false
+}
+
+func ticketLine(payload []byte) (string, bool) {
+	var ticket struct {
+		ID           int64  `json:"id"`
+		Title        string `json:"title"`
+		Status       string `json:"status"`
+		Version      int64  `json:"version"`
+		Archived     bool   `json:"archived"`
+		OwnerMode    string `json:"owner_mode"`
+		OwnerSession string `json:"owner_session"`
+	}
+	if json.Unmarshal(payload, &ticket) != nil || ticket.ID <= 0 {
+		return "", false
+	}
+	line := fmt.Sprintf("Ticket #%d “%s” · %s · v%d", ticket.ID, terminalText(ticket.Title, 60), terminalText(ticket.Status, 40), ticket.Version)
+	if ticket.Archived {
+		line += " · archived"
+	}
+	if ticket.OwnerMode == "scoped" {
+		line += " · scoped to " + terminalText(ticket.OwnerSession, 40)
+	}
+	return line + "\n", true
+}
+
+// commentTicketID pulls the ticket id out of a comments path.
+func commentTicketID(path string) int64 {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	for index, part := range parts {
+		if part == "tickets" && index+1 < len(parts) {
+			if value, err := strconv.ParseInt(parts[index+1], 10, 64); err == nil {
+				return value
+			}
+		}
+	}
+	return 0
+}
+
+// terminalText keeps a single line and never lets stored text drive the terminal.
+func terminalText(value string, maximum int) string {
+	var cleaned strings.Builder
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			cleaned.WriteRune(' ')
+			continue
+		}
+		cleaned.WriteRune(character)
+	}
+	text := strings.TrimSpace(cleaned.String())
+	runes := []rune(text)
+	if len(runes) > maximum {
+		text = string(runes[:maximum-1]) + "…"
+	}
+	return text
+}
+
+func byteLabel(size int64) string {
+	if size < 1024 {
+		return fmt.Sprintf("%d B", size)
+	}
+	return fmt.Sprintf("%.0f KB", float64(size)/1024)
 }
 
 func emitFailure(output io.Writer, err error) int {

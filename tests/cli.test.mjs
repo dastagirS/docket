@@ -277,6 +277,57 @@ isolatedTest("CLI attachments: upload a PNG, list it, fetch its bytes, and delet
   }
 });
 
+isolatedTest("CLI writes print one line on a terminal and full JSON when piped", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-write-prose-"));
+  const server = await startServer(directory);
+  const script = `
+import json, os, pty, select, subprocess, sys, time
+binary, origin = sys.argv[1], sys.argv[2]
+arguments = [binary, "ticket", "create", "--project", "1", "--title", "Prose line", "--server", origin]
+def run(terminal):
+    if not terminal:
+        result = subprocess.run(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        return {"code": result.returncode, "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}
+    master, slave = pty.openpty()
+    try:
+        process = subprocess.Popen(arguments, stdout=slave, stderr=subprocess.PIPE)
+        chunks = []
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                continue
+            if process.poll() is not None:
+                break
+        code = process.wait(timeout=10)
+        return {"code": code, "stdout": b"".join(chunks).decode(), "stderr": process.stderr.read().decode()}
+    finally:
+        os.close(slave)
+        os.close(master)
+print(json.dumps({"terminal": run(True), "pipe": run(False)}))
+`;
+  try {
+    const project = JSON.parse((await execute("curl", ["-sS", "-X", "POST", "-H", "Content-Type: application/json", "-d", JSON.stringify({ name: "Prose", key: "PROSE" }), `${server.origin}/api/projects`], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout);
+    assert.equal(project.id, 1);
+    const { stdout } = await execute("python3", ["-c", script, binary, server.origin], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax, env: { ...process.env, HOME: homeContext.getStore(), DOCKET_ACTOR: "" } });
+    const results = JSON.parse(stdout);
+    assert.equal(results.terminal.code, 0, results.terminal.stderr);
+    assert.equal(results.terminal.stdout.replace(/\r\n/g, "\n"), "Ticket #1 “Prose line” · To Do · v1\n", "A terminal gets one short line");
+    assert.equal(results.pipe.code, 0, results.pipe.stderr);
+    const created = JSON.parse(results.pipe.stdout);
+    assert.equal(created.title, "Prose line", "A pipe still gets the full JSON object");
+    assert.equal(created.description, "");
+  } finally {
+    try { if (server) await stopServer(server.child); } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+});
 isolatedTest("CLI doctor prints prose on a terminal and JSON when piped or with --json", { timeout: 60000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "docket-doctor-"));
   const server = await startServer(directory);

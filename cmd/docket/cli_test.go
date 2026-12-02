@@ -291,3 +291,47 @@ func TestCLIResponseSizeAndHealthValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteSummaryLines(t *testing.T) {
+	ticket := []byte(`{"id":12,"title":"Add login","status":"To Do","version":3,"archived":false,"owner_mode":"scoped","owner_session":"pi/alpha"}`)
+	if line, ok := writeSummary("PATCH", "/api/projects/3/tickets/12", ticket); !ok || line != "Ticket #12 “Add login” · To Do · v3 · scoped to pi/alpha\n" {
+		t.Fatalf("ticket line: %q %t", line, ok)
+	}
+	if line, ok := writeSummary("POST", "/api/projects/3/tickets", []byte(`{"id":5,"title":"New","status":"To Do","version":1,"archived":true}`)); !ok || !strings.Contains(line, "archived") {
+		t.Fatalf("archived ticket line: %q %t", line, ok)
+	}
+	// Stored text must not be able to drive the terminal.
+	if line, ok := writeSummary("POST", "/api/projects/3/tickets", []byte(`{"id":5,"title":"a\u001b[2Jb","status":"To Do","version":1}`)); !ok || strings.ContainsRune(line, 0x1b) {
+		t.Fatalf("escape sequence leaked: %q", line)
+	}
+	if line, ok := writeSummary("POST", "/api/projects/3/tickets/12/comments", []byte(`{"comment":{"id":25},"ticket_version":4}`)); !ok || line != "Comment #25 on ticket #12 · ticket v4\n" {
+		t.Fatalf("comment line: %q %t", line, ok)
+	}
+	if line, ok := writeSummary("POST", "/api/projects/3/tickets/12/attachments?filename=shot.png", []byte(`{"id":4,"filename":"shot.png","bytes":2048}`)); !ok || line != "Image #4 “shot.png” · 2 KB\n" {
+		t.Fatalf("attachment line: %q %t", line, ok)
+	}
+	if line, ok := writeSummary("DELETE", "/api/projects/3/tickets/12/attachments/4", []byte(`{"deleted":true}`)); !ok || line != "Image deleted\n" {
+		t.Fatalf("deleted line: %q %t", line, ok)
+	}
+	if line, ok := writeSummary("POST", "/api/projects", []byte(`{"id":3,"key":"WEB","version":1}`)); !ok || line != "Project WEB #3 · v1\n" {
+		t.Fatalf("project line: %q %t", line, ok)
+	}
+	// Reads and unreadable payloads keep the JSON contract.
+	if _, ok := writeSummary("GET", "/api/projects/3/tickets/12", ticket); ok {
+		t.Fatal("reads must not be summarized")
+	}
+	if _, ok := writeSummary("PATCH", "/api/projects/3/tickets/12", []byte(`not json`)); ok {
+		t.Fatal("unreadable payloads must fall back to JSON")
+	}
+}
+
+func TestTerminalTextIsBoundedAndSingleLine(t *testing.T) {
+	if got := terminalText("a\nb\tc", 60); got != "a b c" {
+		t.Fatalf("control characters: %q", got)
+	}
+	long := strings.Repeat("x", 200)
+	got := terminalText(long, 60)
+	if len([]rune(got)) != 60 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("truncation: %q", got)
+	}
+}
