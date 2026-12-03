@@ -695,18 +695,41 @@ func TestUpdateSummaryWording(t *testing.T) {
 	}
 }
 
-func TestProgressWriterReportsBytesAndThrottles(t *testing.T) {
+func TestProgressLineRendersSpinnerAndBar(t *testing.T) {
+	unicode := progressLine(true, 0, "docket-linux-amd64", 5*1024*1024, 10*1024*1024)
+	if unicode != "⠋ docket-linux-amd64 "+strings.Repeat("█", 12)+strings.Repeat("░", 12)+"  50% 5.0 MB/10.0 MB" {
+		t.Fatalf("unicode frame: %q", unicode)
+	}
+	// Frame advances with the spinner and never falls outside the glyph list.
+	if !strings.HasPrefix(progressLine(true, 13, "x", 0, 10), "⠸ ") {
+		t.Fatalf("frame wrap: %q", progressLine(true, 13, "x", 0, 10))
+	}
+	// A dumb terminal gets ASCII, not mojibake.
+	ascii := progressLine(false, 3, "docket", 0, 0)
+	if ascii != "\\ docket" {
+		t.Fatalf("ascii indeterminate frame: %q", ascii)
+	}
+	// Over-delivery clamps at a full bar instead of overflowing the line.
+	full := progressLine(false, 0, "d", 20, 10)
+	if !strings.Contains(full, strings.Repeat("#", barWidth)+" 200%") {
+		t.Fatalf("clamped bar: %q", full)
+	}
+	if strings.ContainsRune(full, '\u2591') {
+		t.Fatalf("ascii mode leaked a block glyph: %q", full)
+	}
+}
+
+func TestProgressWriterThrottlesAndClears(t *testing.T) {
 	var output strings.Builder
 	moment := time.Unix(0, 0)
-	progress := &progressWriter{out: &output, total: 10 * 1024 * 1024, interval: 200 * time.Millisecond, now: func() time.Time { return moment }}
-	// The first chunk paints immediately, so a slow start never looks hung.
+	progress := &progressWriter{out: &output, label: "docket", total: 10 * 1024 * 1024, interval: 120 * time.Millisecond, now: func() time.Time { return moment }}
+	// The first chunk paints immediately so a slow start never looks hung.
 	if _, err := progress.Write(make([]byte, 1024)); err != nil {
 		t.Fatal(err)
 	}
-	if got := output.String(); got != "\r  1 KB / 10.0 MB (0%)" {
-		t.Fatalf("first chunk: %q", got)
+	if !strings.HasPrefix(output.String(), "\r\033[K") || !strings.Contains(output.String(), " docket ") || !strings.Contains(output.String(), "  0% 1 KB/10.0 MB") {
+		t.Fatalf("first chunk: %q", output.String())
 	}
-	// Chunks inside the interval are counted but not printed.
 	output.Reset()
 	if _, err := progress.Write(make([]byte, 4096)); err != nil {
 		t.Fatal(err)
@@ -718,13 +741,23 @@ func TestProgressWriterReportsBytesAndThrottles(t *testing.T) {
 	if _, err := progress.Write(make([]byte, 5*1024*1024)); err != nil {
 		t.Fatal(err)
 	}
-	if got := output.String(); got != "\r  5.0 MB / 10.0 MB (50%)" {
-		t.Fatalf("painted chunk: %q", got)
+	if !strings.Contains(output.String(), " 50% 5.0 MB/10.0 MB") {
+		t.Fatalf("painted chunk: %q", output.String())
 	}
 	output.Reset()
 	progress.finish()
-	if got := output.String(); got != "\r\033[K" {
-		t.Fatalf("finish must clear the line: %q", got)
+	if output.String() != "\r\033[K" {
+		t.Fatalf("finish must clear the line: %q", output.String())
+	}
+}
+
+func TestSpinnerStopIsIdempotent(t *testing.T) {
+	var output strings.Builder
+	animation := startSpinner(&output, "checking", false)
+	animation.stopLine()
+	animation.stopLine()
+	if !strings.Contains(output.String(), "checking") {
+		t.Fatalf("spinner never painted: %q", output.String())
 	}
 }
 

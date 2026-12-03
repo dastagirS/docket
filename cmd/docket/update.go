@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -59,6 +60,7 @@ type selfUpdater struct {
 	client          *http.Client
 	// progress is stderr when it is a terminal: nil keeps the updater silent.
 	progress io.Writer
+	unicode  bool
 }
 
 // sayf writes a stage line only when a person is watching.
@@ -165,7 +167,7 @@ func executeUpdate(arguments []string, output, diagnostics io.Writer) int {
 	if attachedWriter(diagnostics) {
 		progress = diagnostics
 	}
-	updater := selfUpdater{executable: executable, version: buildVersion, operatingSystem: runtime.GOOS, architecture: runtime.GOARCH, client: client, progress: progress}
+	updater := selfUpdater{executable: executable, version: buildVersion, operatingSystem: runtime.GOOS, architecture: runtime.GOARCH, client: client, progress: progress, unicode: unicodeTerminal()}
 	updater.sayf("checking for updates")
 	result, err := updater.update(ctx, *force)
 	if err != nil {
@@ -195,19 +197,106 @@ func updateSummary(result updateResult) string {
 	return fmt.Sprintf("Already on %s, the latest release. Nothing to do.\n", result.CurrentVersion)
 }
 
-// progressWriter reports download bytes to a terminal. It is only constructed when stderr
-// is attached, so piped or logged runs keep their output deterministic.
+// Terminal progress is hand-rolled: a spinner while waiting and a block bar while bytes
+// arrive. No dependency, no cursor games, and every write goes to stderr only.
+const (
+	spinnerUnicode = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+	spinnerASCII   = `|/-\\`
+	barWidth       = 24
+)
+
+// progressLine is pure so the renderer can be tested without timers or a terminal.
+func progressLine(unicode bool, frame int, label string, written, total int64) string {
+	frames := spinnerASCII
+	full, empty := "#", "-"
+	if unicode {
+		frames, full, empty = spinnerUnicode, "\u2588", "\u2591"
+	}
+	glyphs := []rune(frames)
+	if len(glyphs) == 0 {
+		glyphs = []rune("|")
+	}
+	line := string(glyphs[frame%len(glyphs)]) + " " + label
+	if total <= 0 {
+		return line
+	}
+	filled := int(written * barWidth / total)
+	if filled > barWidth {
+		filled = barWidth
+	}
+	if filled < 0 {
+		filled = 0
+	}
+	var blocks strings.Builder
+	for index := 0; index < barWidth; index++ {
+		if index < filled {
+			blocks.WriteString(full)
+		} else {
+			blocks.WriteString(empty)
+		}
+	}
+	percent := written * 100 / total
+	return fmt.Sprintf("%s %s %3d%% %s/%s", line, blocks.String(), percent, downloadSize(written), downloadSize(total))
+}
+
+// spinner animates an indeterminate stage (release lookup) until stop is called.
+type spinner struct {
+	out     io.Writer
+	label   string
+	unicode bool
+	frame   int
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+func startSpinner(out io.Writer, label string, unicode bool) *spinner {
+	animation := &spinner{out: out, label: label, unicode: unicode, stop: make(chan struct{}), done: make(chan struct{})}
+	animation.render()
+	go func() {
+		defer close(animation.done)
+		ticker := time.NewTicker(120 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-animation.stop:
+				return
+			case <-ticker.C:
+				animation.frame++
+				animation.render()
+			}
+		}
+	}()
+	return animation
+}
+
+func (animation *spinner) render() {
+	fmt.Fprintf(animation.out, "\r\033[K%s", progressLine(animation.unicode, animation.frame, animation.label, 0, 0))
+}
+
+func (animation *spinner) stopLine() {
+	animation.once.Do(func() {
+		close(animation.stop)
+		<-animation.done
+		fmt.Fprint(animation.out, "\r\033[K")
+	})
+}
+
+// progressWriter animates a known-size download and clears the line when it finishes.
 type progressWriter struct {
 	out      io.Writer
+	label    string
 	total    int64
 	written  int64
 	interval time.Duration
 	last     time.Time
 	now      func() time.Time
+	unicode  bool
+	frame    int
 }
 
-func newProgressWriter(out io.Writer, total int64) *progressWriter {
-	return &progressWriter{out: out, total: total, interval: 200 * time.Millisecond, now: time.Now}
+func newProgressWriter(out io.Writer, label string, total int64, unicode bool) *progressWriter {
+	return &progressWriter{out: out, label: label, total: total, interval: 120 * time.Millisecond, now: time.Now, unicode: unicode}
 }
 
 func (progress *progressWriter) Write(data []byte) (int, error) {
@@ -217,17 +306,34 @@ func (progress *progressWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 	progress.last = now
-	percent := int64(0)
-	if progress.total > 0 {
-		percent = progress.written * 100 / progress.total
-	}
-	fmt.Fprintf(progress.out, "\r  %s / %s (%d%%)", downloadSize(progress.written), downloadSize(progress.total), percent)
+	progress.frame++
+	progress.render()
 	return len(data), nil
 }
 
-// finish clears the progress line so the result starts on a clean line.
+func (progress *progressWriter) render() {
+	fmt.Fprintf(progress.out, "\r\033[K%s", progressLine(progress.unicode, progress.frame, progress.label, progress.written, progress.total))
+}
+
+// finish leaves the line ready for the result message.
 func (progress *progressWriter) finish() {
 	fmt.Fprint(progress.out, "\r\033[K")
+}
+
+// unicodeTerminal reports whether the terminal can draw braille and block glyphs.
+func unicodeTerminal() bool {
+	if os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	for _, name := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		value := strings.ToUpper(os.Getenv(name))
+		if value == "" {
+			continue
+		}
+		return strings.Contains(value, "UTF-8") || strings.Contains(value, "UTF8")
+	}
+	// No locale set: modern terminals default to UTF-8.
+	return true
 }
 
 func downloadSize(bytes int64) string {
@@ -419,8 +525,17 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 		return result, errors.Join(writeError, closeError)
 	}
 	var metadataBuffer strings.Builder
-	if _, err := updater.download(ctx, updateMetadataURL, &metadataBuffer, updateMetadataBytesMax); err != nil {
-		return result, err
+	// The release lookup can stall on TLS or GitHub; animate it instead of looking dead.
+	var animation *spinner
+	if updater.progress != nil {
+		animation = startSpinner(updater.progress, "checking the latest release", updater.unicode)
+	}
+	_, metadataError := updater.download(ctx, updateMetadataURL, &metadataBuffer, updateMetadataBytesMax)
+	if animation != nil {
+		animation.stopLine()
+	}
+	if metadataError != nil {
+		return result, metadataError
 	}
 	var release releaseMetadata
 	if err := json.Unmarshal([]byte(metadataBuffer.String()), &release); err != nil {
@@ -487,7 +602,6 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 		return result, errors.Join(err, staged.Close())
 	}
 	defer func() { resultError = errors.Join(resultError, removeOwnedUpdateFile(staged.Name(), stagedInfo)) }()
-	updater.sayf("verifying checksum and release version")
 	if err := checkUpdatePermissions(staged.Name()); err != nil {
 		return result, errors.Join(err, staged.Close())
 	}
@@ -495,14 +609,15 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 	sink := io.Writer(io.MultiWriter(staged, digest))
 	var progress *progressWriter
 	if updater.progress != nil && binarySize > 0 {
-		progress = newProgressWriter(updater.progress, binarySize)
 		updater.sayf("downloading %s (%s)", assetName, downloadSize(binarySize))
+		progress = newProgressWriter(updater.progress, assetName, binarySize, updater.unicode)
 		sink = io.MultiWriter(staged, digest, progress)
 	}
 	size, downloadError := updater.download(ctx, releaseURL+assetName, sink, updateBinaryBytesMax)
 	if progress != nil {
 		progress.finish()
 	}
+	updater.sayf("verifying checksum and release version")
 	if downloadError == nil && (size != binarySize || hex.EncodeToString(digest.Sum(nil)) != expected) {
 		downloadError = errors.New("Release size or SHA-256 mismatch; existing executable unchanged")
 	}
