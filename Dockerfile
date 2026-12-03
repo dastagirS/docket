@@ -43,9 +43,10 @@ RUN GOBIN=/audit go install golang.org/x/vuln/cmd/govulncheck@v1.9.0 \
 FROM scratch AS artifact
 COPY --from=build /build/docket /docket
 
-# QEMU is a verification tool only; it is not copied into the runtime image.
+# QEMU is a verification tool only; it is not copied into the runtime image. It is deliberately
+# unpinned: an Alpine package bump must not fail portability verification of our own binary.
 FROM build AS portable-test
-RUN apk add --no-cache qemu-x86_64=11.0.3-r0
+RUN apk add --no-cache qemu-x86_64
 RUN qemu-x86_64 -cpu qemu64 /build/docket --database /tmp/compat.sqlite --backup-to /tmp/compat-backup.sqlite
 
 FROM scratch AS runtime
