@@ -166,16 +166,20 @@ type jsonDiagnostics struct{ io.Writer }
 
 // interactiveOutput reports whether a person is reading stdout: the few human-facing
 // commands print prose there, while pipes, redirects, and --json keep the JSON contract.
-func interactiveOutput(output io.Writer, arguments []string) bool {
-	if slices.Contains(arguments, "--json") || slices.Contains(arguments, "--json=true") {
-		return false
-	}
+func attachedWriter(output io.Writer) bool {
 	file, ok := output.(*os.File)
 	if !ok {
 		return false
 	}
 	attached, err := terminalAttached(file)
 	return err == nil && attached
+}
+
+func interactiveOutput(output io.Writer, arguments []string) bool {
+	if slices.Contains(arguments, "--json") || slices.Contains(arguments, "--json=true") {
+		return false
+	}
+	return attachedWriter(output)
 }
 
 func doctorSummary(payload []byte) (string, bool) {

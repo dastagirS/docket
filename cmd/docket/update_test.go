@@ -304,7 +304,7 @@ func TestSelfUpdate(t *testing.T) {
 				clone.URL = &address
 				return transport.RoundTrip(clone)
 			}), Timeout: 10 * time.Second}
-			result, err := (selfUpdater{executable, version, system, runtime.GOARCH, client}).update(context.Background(), force)
+			result, err := (selfUpdater{executable: executable, version: version, operatingSystem: system, architecture: runtime.GOARCH, client: client}).update(context.Background(), force)
 			success := scenario == "success" || scenario == "group" || scenario == "forced-development" || scenario == "current" || scenario == "newer"
 			if success && err != nil {
 				t.Fatal(err)
@@ -693,4 +693,55 @@ func TestUpdateSummaryWording(t *testing.T) {
 	if current != "Already on v0.0.8, the latest release. Nothing to do.\n" {
 		t.Fatalf("unexpected current summary: %q", current)
 	}
+}
+
+func TestProgressWriterReportsBytesAndThrottles(t *testing.T) {
+	var output strings.Builder
+	moment := time.Unix(0, 0)
+	progress := &progressWriter{out: &output, total: 10 * 1024 * 1024, interval: 200 * time.Millisecond, now: func() time.Time { return moment }}
+	// The first chunk paints immediately, so a slow start never looks hung.
+	if _, err := progress.Write(make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); got != "\r  1 KB / 10.0 MB (0%)" {
+		t.Fatalf("first chunk: %q", got)
+	}
+	// Chunks inside the interval are counted but not printed.
+	output.Reset()
+	if _, err := progress.Write(make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "" {
+		t.Fatalf("throttled chunk repainted: %q", output.String())
+	}
+	moment = moment.Add(300 * time.Millisecond)
+	if _, err := progress.Write(make([]byte, 5*1024*1024)); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); got != "\r  5.0 MB / 10.0 MB (50%)" {
+		t.Fatalf("painted chunk: %q", got)
+	}
+	output.Reset()
+	progress.finish()
+	if got := output.String(); got != "\r\033[K" {
+		t.Fatalf("finish must clear the line: %q", got)
+	}
+}
+
+func TestUpdaterStaysSilentWithoutATerminal(t *testing.T) {
+	// Piped or logged update runs must not emit progress: scripts parse stdout and CI
+	// treats stderr noise as a failure signal.
+	var output, diagnostics strings.Builder
+	if code := execute([]string{"update", "--help"}, strings.NewReader(""), &output, &diagnostics); code != 0 {
+		t.Fatalf("help failed: %d", code)
+	}
+	if diagnostics.Len() != 0 {
+		t.Fatalf("help wrote diagnostics: %q", diagnostics.String())
+	}
+	if attachedWriter(&output) {
+		t.Fatal("a buffer must not be treated as a terminal")
+	}
+	// A nil progress writer is the non-terminal path: stage lines are dropped, not queued.
+	updater := selfUpdater{progress: nil}
+	updater.sayf("should not appear")
 }

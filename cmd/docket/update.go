@@ -40,7 +40,7 @@ const (
 	updateELFHeaderBytes   = 64
 	updateMachineOffset    = 18
 	updateMachineAMD64     = 62
-	updateHelp             = "Usage: docket update [--force] [--json]\n\nDownload the latest stable GitHub release and atomically replace this executable.\n--force allows development/unversioned builds to be replaced by a stable release.\nEqual/newer stable versions are left alone. No sudo, database changes, or service restart.\n"
+	updateHelp             = "Usage: docket update [--force] [--json]\n\nDownload the latest stable GitHub release and atomically replace this executable.\n--force allows development/unversioned builds to be replaced by a stable release.\nEqual/newer stable versions are left alone. No sudo, database changes, or service restart.\nStages and download progress go to stderr when it is a terminal; stdout keeps the result.\n"
 )
 
 type updateResult struct {
@@ -57,6 +57,16 @@ type selfUpdater struct {
 	operatingSystem string
 	architecture    string
 	client          *http.Client
+	// progress is stderr when it is a terminal: nil keeps the updater silent.
+	progress io.Writer
+}
+
+// sayf writes a stage line only when a person is watching.
+func (updater selfUpdater) sayf(format string, arguments ...any) {
+	if updater.progress == nil {
+		return
+	}
+	fmt.Fprintf(updater.progress, "  "+format+"\n", arguments...)
 }
 
 type releaseMetadata struct {
@@ -151,7 +161,13 @@ func executeUpdate(arguments []string, output, diagnostics io.Writer) int {
 	defer stop()
 	ctx, cancel := context.WithTimeout(signalContext, updateTimeout)
 	defer cancel()
-	result, err := (selfUpdater{executable, buildVersion, runtime.GOOS, runtime.GOARCH, client}).update(ctx, *force)
+	var progress io.Writer
+	if attachedWriter(diagnostics) {
+		progress = diagnostics
+	}
+	updater := selfUpdater{executable: executable, version: buildVersion, operatingSystem: runtime.GOOS, architecture: runtime.GOARCH, client: client, progress: progress}
+	updater.sayf("checking for updates")
+	result, err := updater.update(ctx, *force)
 	if err != nil {
 		return emitFailure(diagnostics, err)
 	}
@@ -177,6 +193,48 @@ func updateSummary(result updateResult) string {
 		return fmt.Sprintf("Updated %s to %s at %s. Restart a running service to load it.\n", result.CurrentVersion, result.LatestVersion, result.Executable)
 	}
 	return fmt.Sprintf("Already on %s, the latest release. Nothing to do.\n", result.CurrentVersion)
+}
+
+// progressWriter reports download bytes to a terminal. It is only constructed when stderr
+// is attached, so piped or logged runs keep their output deterministic.
+type progressWriter struct {
+	out      io.Writer
+	total    int64
+	written  int64
+	interval time.Duration
+	last     time.Time
+	now      func() time.Time
+}
+
+func newProgressWriter(out io.Writer, total int64) *progressWriter {
+	return &progressWriter{out: out, total: total, interval: 200 * time.Millisecond, now: time.Now}
+}
+
+func (progress *progressWriter) Write(data []byte) (int, error) {
+	progress.written += int64(len(data))
+	now := progress.now()
+	if !progress.last.IsZero() && now.Sub(progress.last) < progress.interval && progress.written < progress.total {
+		return len(data), nil
+	}
+	progress.last = now
+	percent := int64(0)
+	if progress.total > 0 {
+		percent = progress.written * 100 / progress.total
+	}
+	fmt.Fprintf(progress.out, "\r  %s / %s (%d%%)", downloadSize(progress.written), downloadSize(progress.total), percent)
+	return len(data), nil
+}
+
+// finish clears the progress line so the result starts on a clean line.
+func (progress *progressWriter) finish() {
+	fmt.Fprint(progress.out, "\r\033[K")
+}
+
+func downloadSize(bytes int64) string {
+	if bytes < 1024*1024 {
+		return fmt.Sprintf("%.0f KB", float64(bytes)/1024)
+	}
+	return fmt.Sprintf("%.1f MB", float64(bytes)/(1024*1024))
 }
 
 func (updater selfUpdater) download(ctx context.Context, location string, target io.Writer, bytesMax int64) (int64, error) {
@@ -372,6 +430,7 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 	if !stable || release.Draft == nil || *release.Draft || release.Prerelease == nil || *release.Prerelease {
 		return result, errors.New("GitHub did not return a published stable release")
 	}
+	updater.sayf("latest release is %s", release.Tag)
 	result = updateResult{Status: "up_to_date", CurrentVersion: updater.version, LatestVersion: release.Tag, Executable: updater.executable, ServiceRestart: "not_restarted"}
 	if currentStable && compareVersions(currentVersion, latestVersion) >= 0 {
 		return result, nil
@@ -428,11 +487,22 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 		return result, errors.Join(err, staged.Close())
 	}
 	defer func() { resultError = errors.Join(resultError, removeOwnedUpdateFile(staged.Name(), stagedInfo)) }()
+	updater.sayf("verifying checksum and release version")
 	if err := checkUpdatePermissions(staged.Name()); err != nil {
 		return result, errors.Join(err, staged.Close())
 	}
 	digest := sha256.New()
-	size, downloadError := updater.download(ctx, releaseURL+assetName, io.MultiWriter(staged, digest), updateBinaryBytesMax)
+	sink := io.Writer(io.MultiWriter(staged, digest))
+	var progress *progressWriter
+	if updater.progress != nil && binarySize > 0 {
+		progress = newProgressWriter(updater.progress, binarySize)
+		updater.sayf("downloading %s (%s)", assetName, downloadSize(binarySize))
+		sink = io.MultiWriter(staged, digest, progress)
+	}
+	size, downloadError := updater.download(ctx, releaseURL+assetName, sink, updateBinaryBytesMax)
+	if progress != nil {
+		progress.finish()
+	}
 	if downloadError == nil && (size != binarySize || hex.EncodeToString(digest.Sum(nil)) != expected) {
 		downloadError = errors.New("Release size or SHA-256 mismatch; existing executable unchanged")
 	}
@@ -443,6 +513,7 @@ func (updater selfUpdater) update(ctx context.Context, force bool) (result updat
 		downloadError = staged.Chown(-1, int(ownership.Gid))
 	}
 	if downloadError == nil {
+		updater.sayf("installing to %s", updater.executable)
 		downloadError = staged.Chmod(original.Mode().Perm())
 	}
 	if downloadError == nil {

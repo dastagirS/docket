@@ -24,7 +24,7 @@ docket version
 docket update
 ```
 
-Release executables carry their stable `vMAJOR.MINOR.PATCH` version; local builds report `dev` unless built with `make build BUILD_VERSION=vMAJOR.MINOR.PATCH`. `docket version` (also `--version`) prints text without contacting a server. `docket update` reports JSON, downloads the latest published stable release from GitHub, and updates only the actual executable being invoked—not another installed copy. Linux x86-64 and Apple Silicon macOS are supported.
+Release executables carry their stable `vMAJOR.MINOR.PATCH` version; local builds report `dev` unless built with `make build BUILD_VERSION=vMAJOR.MINOR.PATCH`. `docket version` (also `--version`) prints text without contacting a server. `docket update` reports JSON (or one prose line on a terminal), downloads the latest published stable release from GitHub, and updates only the actual executable being invoked—not another installed copy. Stage lines and a byte-counted download indicator go to stderr when it is a terminal, so a slow download never looks hung; piped or logged runs stay silent. Linux x86-64 and Apple Silicon macOS are supported.
 
 Equal or newer stable versions are left alone. Development/unversioned builds refuse replacement unless explicitly invoked with `docket update --force`; that can discard local features absent from the stable release. Force does not bypass checksum/platform/version verification or downgrade a known newer stable version.
 
