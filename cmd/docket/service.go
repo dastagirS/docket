@@ -18,12 +18,14 @@ import (
 	"time"
 )
 
-// `docket service` manages one user systemd unit. It never uses sudo, writes only under
-// ~/.config/systemd/user, and replaces an existing unit only when that unit carries our
-// marker (or --force backs the foreign file up first).
+// `docket service` manages one user service: a systemd unit on Linux, a LaunchAgent plist on
+// macOS. It never uses sudo, writes only inside the user's own config directory, and replaces
+// an existing file only when that file carries our marker (or --force backs it up first).
 const (
 	serviceUnitName  = "docket.service"
+	launchdLabel     = "dev.docket.board"
 	serviceMarker    = "# Managed by docket service install: this file is rewritten by docket."
+	launchdMarker    = "<!-- Managed by docket service install: this file is rewritten by docket. -->"
 	serviceLinesMax  = 2000
 	serviceOutputMax = 2000
 	serviceDirective = 0o700
@@ -44,6 +46,14 @@ type serviceManager struct {
 	health        func(origin string) error
 	healthTry     int
 	healthGap     time.Duration
+	uid           int
+	logPath       string
+}
+
+type serviceCommand struct {
+	name          string
+	arguments     []string
+	ignoreFailure bool
 }
 
 func defaultServiceManager() (*serviceManager, error) {
@@ -59,12 +69,21 @@ func defaultServiceManager() (*serviceManager, error) {
 	if err != nil {
 		return nil, errors.New("Cannot determine the home directory")
 	}
-	config := os.Getenv("XDG_CONFIG_HOME")
-	if config == "" {
-		config = filepath.Join(home, ".config")
+	unitDirectory, logPath := "", ""
+	if runtime.GOOS == "darwin" {
+		unitDirectory = filepath.Join(home, "Library", "LaunchAgents")
+		logPath = filepath.Join(home, "Library", "Logs", "docket.log")
+	} else {
+		config := os.Getenv("XDG_CONFIG_HOME")
+		if config == "" {
+			config = filepath.Join(home, ".config")
+		}
+		unitDirectory = filepath.Join(config, "systemd", "user")
 	}
 	return &serviceManager{
-		unitDirectory: filepath.Join(config, "systemd", "user"),
+		unitDirectory: unitDirectory,
+		logPath:       logPath,
+		uid:           os.Getuid(),
 		executable:    resolved,
 		homeDirectory: home,
 		goos:          runtime.GOOS,
@@ -86,17 +105,55 @@ func probeHealth(origin string) error {
 }
 
 func (manager *serviceManager) supported() error {
-	if manager.goos != "linux" {
-		return errors.New("docket service manages user systemd units and is available on Linux only")
+	switch manager.goos {
+	case "linux":
+		if _, err := manager.lookPath("systemctl"); err != nil {
+			return errors.New("docket service needs systemctl on PATH")
+		}
+		return nil
+	case "darwin":
+		if _, err := manager.lookPath("launchctl"); err != nil {
+			return errors.New("docket service needs launchctl on PATH")
+		}
+		return nil
+	default:
+		return errors.New("docket service manages a user service and is available on Linux and macOS only")
 	}
-	if _, err := manager.lookPath("systemctl"); err != nil {
-		return errors.New("docket service needs systemctl on PATH")
+}
+
+// darwin reports a LaunchAgent; everything else reads as the Linux unit.
+func (manager *serviceManager) darwin() bool { return manager.goos == "darwin" }
+
+func (manager *serviceManager) unitLabel() string {
+	if manager.darwin() {
+		return launchdLabel
 	}
-	return nil
+	return serviceUnitName
+}
+
+func (manager *serviceManager) marker() string {
+	if manager.darwin() {
+		return launchdMarker
+	}
+	return serviceMarker
 }
 
 func (manager *serviceManager) unitPath() string {
+	if manager.darwin() {
+		return filepath.Join(manager.homeDirectory, "Library", "LaunchAgents", launchdLabel+".plist")
+	}
 	return filepath.Join(manager.unitDirectory, serviceUnitName)
+}
+
+func (manager *serviceManager) domain() string {
+	return "gui/" + strconv.Itoa(manager.uid)
+}
+
+func (manager *serviceManager) managerName() string {
+	if manager.darwin() {
+		return "launchd"
+	}
+	return "systemd"
 }
 
 func (manager *serviceManager) installed() (bool, bool, error) {
@@ -107,7 +164,7 @@ func (manager *serviceManager) installed() (bool, bool, error) {
 	if err != nil {
 		return false, false, errors.New("Cannot read the existing service unit")
 	}
-	return true, strings.Contains(string(payload), serviceMarker), nil
+	return true, strings.Contains(string(payload), manager.marker()), nil
 }
 
 func (manager *serviceManager) requireManaged(action string) error {
@@ -119,27 +176,97 @@ func (manager *serviceManager) requireManaged(action string) error {
 		return fmt.Errorf("No Docket service installed; run docket service install before docket service %s", action)
 	}
 	if !managed {
-		return errors.New("That docket.service was not written by docket; inspect it, or run docket service install --force to back it up and replace it")
+		return fmt.Errorf("That %s was not written by docket; inspect it, or run docket service install --force to back it up and replace it", filepath.Base(manager.unitPath()))
 	}
 	return nil
 }
 
 func serviceHelp() string {
+	target := "~/.config/systemd/user/docket.service"
+	activate := "then daemon-reload and enable --now"
+	logs := "journalctl --user"
+	if runtime.GOOS == "darwin" {
+		target = "~/Library/LaunchAgents/" + launchdLabel + ".plist"
+		activate = "then bootstrap it into your GUI session"
+		logs = "tail ~/Library/Logs/docket.log"
+	}
 	return "Usage: docket service <install|status|start|stop|restart|logs|uninstall> [options]\n\n" +
-		"install    write ~/.config/systemd/user/docket.service, then daemon-reload and enable --now\n" +
+		"install    write " + target + ", " + activate + "\n" +
 		"           --database PATH   default ~/.local/share/docket/docket.sqlite\n" +
 		"           --listen HOST:PORT default 127.0.0.1:7331\n" +
 		"           --public-url URL  required for non-loopback listeners; defaults to http://LISTEN\n" +
-		"           --force           back up an existing unit as docket.service.bak-TIMESTAMP, then replace it\n" +
+		"           --force           back up an existing unit as NAME.bak-TIMESTAMP, then replace it\n" +
 		"           --dry-run         print the generated unit without writing it\n" +
-		"status     systemd state plus a /healthz probe\n" +
-		"start      start the installed unit\n" +
-		"stop       stop the installed unit\n" +
-		"restart    restart the installed unit and wait for health\n" +
-		"logs       journalctl --user; --lines N (1-2000, default 200)\n" +
-		"uninstall  disable, stop, and remove a unit this command wrote\n\n" +
-		"No sudo, no system-wide units, no writes outside ~/.config/systemd/user.\n" +
-		"A foreign docket.service is refused unless --force backs it up first.\n"
+		"status     service state plus a /healthz probe\n" +
+		"start      start the installed service\n" +
+		"stop       stop the installed service\n" +
+		"restart    restart the installed service and wait for health\n" +
+		"logs       " + logs + "; --lines N (1-2000, default 200)\n" +
+		"uninstall  stop, unload, and remove a service this command wrote\n\n" +
+		"No sudo, no system-wide services, no writes outside your own config and log directories.\n" +
+		"A foreign unit or plist is refused unless --force backs it up first.\n"
+}
+
+// activation loads the written service file and starts it.
+func (manager *serviceManager) activation() []serviceCommand {
+	if manager.darwin() {
+		return []serviceCommand{
+			{name: "launchctl", arguments: []string{"bootout", manager.domain() + "/" + launchdLabel}, ignoreFailure: true},
+			{name: "launchctl", arguments: []string{"bootstrap", manager.domain(), manager.unitPath()}},
+		}
+	}
+	return []serviceCommand{
+		{name: "systemctl", arguments: []string{"--user", "daemon-reload"}},
+		{name: "systemctl", arguments: []string{"--user", "enable", "--now", serviceUnitName}},
+	}
+}
+
+// deactivation stops and unloads the service before its file is removed.
+func (manager *serviceManager) deactivation() []serviceCommand {
+	if manager.darwin() {
+		return []serviceCommand{{name: "launchctl", arguments: []string{"bootout", manager.domain() + "/" + launchdLabel}, ignoreFailure: true}}
+	}
+	return []serviceCommand{{name: "systemctl", arguments: []string{"--user", "disable", "--now", serviceUnitName}}}
+}
+
+func (manager *serviceManager) reloadAfterRemove() (string, error) {
+	if manager.darwin() {
+		return "", nil
+	}
+	return manager.run("systemctl", "--user", "daemon-reload")
+}
+
+func (manager *serviceManager) simpleCommands(action string) []serviceCommand {
+	if manager.darwin() {
+		target := manager.domain() + "/" + launchdLabel
+		switch action {
+		case "start":
+			return []serviceCommand{{name: "launchctl", arguments: []string{"bootstrap", manager.domain(), manager.unitPath()}}}
+		case "stop":
+			return []serviceCommand{{name: "launchctl", arguments: []string{"bootout", target}}}
+		default:
+			return []serviceCommand{{name: "launchctl", arguments: []string{"kickstart", "-k", target}}}
+		}
+	}
+	return []serviceCommand{{name: "systemctl", arguments: []string{"--user", action, serviceUnitName}}}
+}
+
+func (manager *serviceManager) statusCommand() serviceCommand {
+	if manager.darwin() {
+		return serviceCommand{name: "launchctl", arguments: []string{"print", manager.domain() + "/" + launchdLabel}}
+	}
+	return serviceCommand{name: "systemctl", arguments: []string{"--user", "show", serviceUnitName, "--no-pager", "--property=ActiveState", "--property=SubState", "--property=MainPID"}}
+}
+
+// runServiceCommands stops at the first failure that is not explicitly ignorable.
+func runServiceCommands(manager *serviceManager, commands []serviceCommand) (string, error) {
+	for _, command := range commands {
+		output, err := manager.run(command.name, command.arguments...)
+		if err != nil && !command.ignoreFailure {
+			return output, err
+		}
+	}
+	return "", nil
 }
 
 func executeService(arguments []string, output, diagnostics io.Writer) int {
@@ -239,7 +366,12 @@ func serviceInstall(manager *serviceManager, arguments []string) (serviceResult,
 		return serviceResult{}, errors.New("A docket.service already exists and was not written by docket; inspect it, or run docket service install --force to back it up and replace it")
 	}
 	if err := os.MkdirAll(manager.unitDirectory, serviceDirective); err != nil {
-		return serviceResult{}, errors.New("Cannot create ~/.config/systemd/user")
+		return serviceResult{}, fmt.Errorf("Cannot create %s", manager.unitDirectory)
+	}
+	if manager.darwin() {
+		if err := os.MkdirAll(filepath.Dir(manager.logPath), serviceDirective); err != nil {
+			return serviceResult{}, fmt.Errorf("Cannot create %s", filepath.Dir(manager.logPath))
+		}
 	}
 	if installed && *force {
 		backup = fmt.Sprintf("%s.bak-%s", manager.unitPath(), time.Now().UTC().Format("20060102T150405Z"))
@@ -250,15 +382,12 @@ func serviceInstall(manager *serviceManager, arguments []string) (serviceResult,
 	if err := writeFileAtomic(manager.unitPath(), []byte(unit)); err != nil {
 		return serviceResult{}, errors.New("Cannot write the service unit")
 	}
-	if output, err := manager.run("systemctl", "--user", "daemon-reload"); err != nil {
-		return serviceResult{}, fmt.Errorf("Unit written but daemon-reload failed: %s", bounded(output))
-	}
-	if output, err := manager.run("systemctl", "--user", "enable", "--now", serviceUnitName); err != nil {
-		// A unit systemd refuses must not stay enabled: undo our own write, keep any backup.
-		_, _ = manager.run("systemctl", "--user", "disable", serviceUnitName)
+	if output, err := runServiceCommands(manager, manager.activation()); err != nil {
+		// A service the platform refuses must not stay loaded: undo our own write, keep any backup.
+		_, _ = runServiceCommands(manager, manager.deactivation())
 		_ = os.Remove(manager.unitPath())
-		_, _ = manager.run("systemctl", "--user", "daemon-reload")
-		return serviceResult{}, fmt.Errorf("systemd refused the unit, so it was rolled back: %s", bounded(output))
+		_, _ = manager.reloadAfterRemove()
+		return serviceResult{}, fmt.Errorf("%s refused the unit, so it was rolled back: %s", manager.managerName(), bounded(output))
 	}
 	if err := waitForHealth(manager, origin); err != nil {
 		return serviceResult{}, fmt.Errorf("Unit enabled but %s did not report healthy yet: %v. Inspect docket service status", origin, err)
@@ -271,7 +400,7 @@ func serviceInstall(manager *serviceManager, arguments []string) (serviceResult,
 	fmt.Fprintf(&summary, "  %s serve --database %s --listen %s --public-url %s\n", manager.executable, absoluteDatabase, listen, origin)
 	fmt.Fprintf(&summary, "  healthy at %s\n", origin)
 	return serviceResult{summary: summary.String(), value: map[string]any{
-		"installed": true, "unit": manager.unitPath(), "backup": backup,
+		"installed": true, "unit": manager.unitPath(), "backup": backup, "platform": manager.goos,
 		"executable": manager.executable, "database": absoluteDatabase, "listen": listen, "public_url": origin, "healthy": true,
 	}}, nil
 }
@@ -338,6 +467,9 @@ func checkServiceData(database string) error {
 }
 
 func serviceUnit(manager *serviceManager, database, listen, origin string) string {
+	if manager.darwin() {
+		return launchdPlist(manager, database, listen, origin)
+	}
 	workingDirectory := filepath.Dir(database)
 	return serviceMarker + "\n" +
 		"[Unit]\n" +
@@ -356,6 +488,43 @@ func serviceUnit(manager *serviceManager, database, listen, origin string) strin
 		"\n" +
 		"[Install]\n" +
 		"WantedBy=default.target\n"
+}
+
+// launchdPlist mirrors the systemd unit: run at load, restart only on failure, private umask,
+// and logs to a file because launchd has no journal.
+func launchdPlist(manager *serviceManager, database, listen, origin string) string {
+	workingDirectory := filepath.Dir(database)
+	arguments := []string{manager.executable, "serve", "--database", database, "--listen", listen, "--public-url", origin}
+	plist := strings.Builder{}
+	plist.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+	plist.WriteString("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+	plist.WriteString("<plist version=\"1.0\">\n")
+	plist.WriteString(launchdMarker + "\n")
+	plist.WriteString("<dict>\n")
+	fmt.Fprintf(&plist, "\t<key>Label</key>\n\t<string>%s</string>\n", xmlEscape(launchdLabel))
+	plist.WriteString("\t<key>ProgramArguments</key>\n\t<array>\n")
+	for _, argument := range arguments {
+		fmt.Fprintf(&plist, "\t\t<string>%s</string>\n", xmlEscape(argument))
+	}
+	plist.WriteString("\t</array>\n")
+	fmt.Fprintf(&plist, "\t<key>WorkingDirectory</key>\n\t<string>%s</string>\n", xmlEscape(workingDirectory))
+	plist.WriteString("\t<key>RunAtLoad</key>\n\t<true/>\n")
+	plist.WriteString("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n")
+	plist.WriteString("\t<key>ThrottleInterval</key>\n\t<integer>2</integer>\n")
+	// launchd reads Umask as a decimal integer, so 63 is the 0077 an operator expects.
+	plist.WriteString("\t<key>Umask</key>\n\t<integer>63</integer>\n")
+	fmt.Fprintf(&plist, "\t<key>StandardOutPath</key>\n\t<string>%s</string>\n", xmlEscape(manager.logPath))
+	fmt.Fprintf(&plist, "\t<key>StandardErrorPath</key>\n\t<string>%s</string>\n", xmlEscape(manager.logPath))
+	plist.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
+	fmt.Fprintf(&plist, "\t\t<key>HOME</key>\n\t\t<string>%s</string>\n", xmlEscape(manager.homeDirectory))
+	plist.WriteString("\t</dict>\n")
+	plist.WriteString("</dict>\n")
+	plist.WriteString("</plist>\n")
+	return plist.String()
+}
+
+func xmlEscape(value string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&apos;").Replace(value)
 }
 
 // systemdQuote keeps one ExecStart argument one argument; newlines would break the unit file.
@@ -443,11 +612,16 @@ func serviceStatus(manager *serviceManager, arguments []string) (serviceResult, 
 		summary.WriteString("No Docket service installed. Run docket service install.\n")
 		return serviceResult{summary: summary.String(), value: value}, nil
 	}
-	output, err := manager.run("systemctl", "--user", "show", serviceUnitName, "--no-pager", "--property=ActiveState", "--property=SubState", "--property=MainPID")
-	if err != nil {
+	status := manager.statusCommand()
+	output, err := manager.run(status.name, status.arguments...)
+	if err != nil && !manager.darwin() {
 		return serviceResult{}, fmt.Errorf("Cannot read the unit state: %s", bounded(output))
 	}
-	fields := parseSystemdProperties(output)
+	if err != nil {
+		// launchctl print fails for a loaded-nowhere service; that is a state, not an error.
+		output = ""
+	}
+	fields := parseServiceProperties(manager.goos, output)
 	value["active"] = fields["ActiveState"] == "active"
 	value["sub_state"] = fields["SubState"]
 	value["pid"] = fields["MainPID"]
@@ -468,6 +642,13 @@ func serviceStatus(manager *serviceManager, arguments []string) (serviceResult, 
 	return serviceResult{summary: summary.String(), value: value}, nil
 }
 
+func parseServiceProperties(goos, output string) map[string]string {
+	if goos == "darwin" {
+		return parseLaunchdProperties(output)
+	}
+	return parseSystemdProperties(output)
+}
+
 func parseSystemdProperties(output string) map[string]string {
 	fields := map[string]string{"ActiveState": "unknown", "SubState": "unknown", "MainPID": "0"}
 	for _, line := range strings.Split(output, "\n") {
@@ -479,11 +660,54 @@ func parseSystemdProperties(output string) map[string]string {
 	return fields
 }
 
-// serviceOriginFromUnit reads ExecStart so status probes the same URL the unit advertises.
+// launchctl print reports "state = running" and "pid = 4242" for a loaded agent.
+func parseLaunchdProperties(output string) map[string]string {
+	fields := map[string]string{"ActiveState": "not loaded", "SubState": "not loaded", "MainPID": "0"}
+	for _, line := range strings.Split(output, "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(name) {
+		case "state":
+			fields["SubState"] = value
+			if value == "running" {
+				fields["ActiveState"] = "active"
+			} else {
+				fields["ActiveState"] = value
+			}
+		case "pid":
+			fields["MainPID"] = value
+		}
+	}
+	return fields
+}
+
+// serviceOriginFromUnit reads the service file so status probes the URL it advertises.
 func serviceOriginFromUnit(manager *serviceManager) (string, error) {
 	payload, err := os.ReadFile(manager.unitPath())
 	if err != nil {
 		return "", err
+	}
+	if manager.darwin() {
+		const publicURLKey = "<string>--public-url</string>"
+		index := strings.Index(string(payload), publicURLKey)
+		if index < 0 {
+			return "", errors.New("LaunchAgent has no recognisable public URL")
+		}
+		rest := string(payload)[index+len(publicURLKey):]
+		opening := strings.Index(rest, "<string>")
+		closing := strings.Index(rest, "</string>")
+		if opening < 0 || closing < 0 || closing < opening+len("<string>") {
+			return "", errors.New("LaunchAgent has no recognisable public URL")
+		}
+		value := rest[opening+len("<string>") : closing]
+		parsed, err := url.Parse(strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", "\"", "&apos;", "'").Replace(value))
+		if err != nil || parsed.Host == "" {
+			return "", errors.New("LaunchAgent has no recognisable public URL")
+		}
+		return parsed.Scheme + "://" + parsed.Host, nil
 	}
 	for _, line := range strings.Split(string(payload), "\n") {
 		if !strings.HasPrefix(line, "ExecStart=") {
@@ -514,11 +738,15 @@ func serviceSimple(manager *serviceManager, action string, arguments []string) (
 	if err := manager.requireManaged(action); err != nil {
 		return serviceResult{}, err
 	}
-	output, err := manager.run("systemctl", "--user", action, serviceUnitName)
-	if err != nil {
-		return serviceResult{}, fmt.Errorf("systemctl --user %s failed: %s", action, bounded(output))
+	output, err := runServiceCommands(manager, manager.simpleCommands(action))
+	if err != nil && manager.darwin() && action == "restart" {
+		// kickstart cannot revive an agent that stop unloaded; bootstrap does that.
+		output, err = runServiceCommands(manager, []serviceCommand{{name: "launchctl", arguments: []string{"bootstrap", manager.domain(), manager.unitPath()}}})
 	}
-	summary := fmt.Sprintf("%s docket.service\n", strings.ToUpper(action[:1])+action[1:])
+	if err != nil {
+		return serviceResult{}, fmt.Errorf("%s %s failed: %s", manager.managerName(), action, bounded(output))
+	}
+	summary := fmt.Sprintf("%s %s\n", strings.ToUpper(action[:1])+action[1:], manager.unitLabel())
 	value := map[string]any{"action": action, "unit": manager.unitPath(), "ok": true}
 	if action == "start" || action == "restart" {
 		if origin, originError := serviceOriginFromUnit(manager); originError == nil {
@@ -546,11 +774,37 @@ func serviceLogs(manager *serviceManager, arguments []string) (serviceResult, er
 	if err := manager.requireManaged("logs"); err != nil {
 		return serviceResult{}, err
 	}
-	output, err := manager.run("journalctl", "--user", "-u", serviceUnitName, "-n", strconv.Itoa(*lines), "--no-pager")
+	output, err := manager.readLogs(*lines)
 	if err != nil {
-		return serviceResult{}, fmt.Errorf("journalctl failed: %s", bounded(output))
+		return serviceResult{}, err
 	}
 	return serviceResult{summary: output, value: map[string]any{"lines": *lines, "log": bounded(output)}}, nil
+}
+
+func (manager *serviceManager) readLogs(lines int) (string, error) {
+	if !manager.darwin() {
+		output, err := manager.run("journalctl", "--user", "-u", serviceUnitName, "-n", strconv.Itoa(lines), "--no-pager")
+		if err != nil {
+			return "", fmt.Errorf("journalctl failed: %s", bounded(output))
+		}
+		return output, nil
+	}
+	payload, err := os.ReadFile(manager.logPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("Cannot read %s", manager.logPath)
+	}
+	text := strings.TrimRight(string(payload), "\n")
+	if text == "" {
+		return "", nil
+	}
+	split := strings.Split(text, "\n")
+	if len(split) > lines {
+		split = split[len(split)-lines:]
+	}
+	return strings.Join(split, "\n") + "\n", nil
 }
 
 func serviceUninstall(manager *serviceManager, arguments []string) (serviceResult, error) {
@@ -562,15 +816,15 @@ func serviceUninstall(manager *serviceManager, arguments []string) (serviceResul
 	if err := manager.requireManaged("uninstall"); err != nil {
 		return serviceResult{}, err
 	}
-	output, err := manager.run("systemctl", "--user", "disable", "--now", serviceUnitName)
+	output, err := runServiceCommands(manager, manager.deactivation())
 	if err != nil {
-		return serviceResult{}, fmt.Errorf("systemctl --user disable --now failed: %s", bounded(output))
+		return serviceResult{}, fmt.Errorf("%s could not stop the service: %s", manager.managerName(), bounded(output))
 	}
 	if err := os.Remove(manager.unitPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return serviceResult{}, errors.New("Unit disabled but its file could not be removed")
+		return serviceResult{}, errors.New("Service stopped but its file could not be removed")
 	}
-	if output, err := manager.run("systemctl", "--user", "daemon-reload"); err != nil {
-		return serviceResult{}, fmt.Errorf("Unit removed but daemon-reload failed: %s", bounded(output))
+	if output, err := manager.reloadAfterRemove(); err != nil {
+		return serviceResult{}, fmt.Errorf("Service removed but daemon-reload failed: %s", bounded(output))
 	}
-	return serviceResult{summary: "Removed " + manager.unitPath() + " and disabled docket.service\n", value: map[string]any{"uninstalled": true, "unit": manager.unitPath()}}, nil
+	return serviceResult{summary: "Removed " + manager.unitPath() + " and unloaded " + manager.unitLabel() + "\n", value: map[string]any{"uninstalled": true, "unit": manager.unitPath()}}, nil
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/xml"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,14 +260,18 @@ func TestServiceLogsBoundsInput(t *testing.T) {
 
 func TestServiceRejectsUnsupportedPlatform(t *testing.T) {
 	manager, _, _ := newServiceFixture(t)
-	manager.goos = "darwin"
-	if err := manager.supported(); err == nil || !strings.Contains(err.Error(), "Linux only") {
-		t.Fatalf("darwin must be refused: %v", err)
+	manager.goos = "windows"
+	if err := manager.supported(); err == nil || !strings.Contains(err.Error(), "Linux and macOS") {
+		t.Fatalf("windows must be refused: %v", err)
 	}
 	manager.goos = "linux"
 	manager.lookPath = func(string) (string, error) { return "", errors.New("missing") }
 	if err := manager.supported(); err == nil || !strings.Contains(err.Error(), "systemctl") {
 		t.Fatalf("missing systemctl must be refused: %v", err)
+	}
+	manager.goos = "darwin"
+	if err := manager.supported(); err == nil || !strings.Contains(err.Error(), "launchctl") {
+		t.Fatalf("missing launchctl must be refused: %v", err)
 	}
 }
 
@@ -323,5 +329,182 @@ func TestServiceInstallRollsBackARefusedUnit(t *testing.T) {
 	}
 	if !disableSeen {
 		t.Fatalf("rollback must disable the refused unit: %+v", *calls)
+	}
+}
+
+func newDarwinServiceFixture(t *testing.T) (*serviceManager, *[]recordedCall, *int) {
+	t.Helper()
+	home := t.TempDir()
+	calls := &[]recordedCall{}
+	healthCalls := new(int)
+	return &serviceManager{
+		unitDirectory: filepath.Join(home, "Library", "LaunchAgents"),
+		logPath:       filepath.Join(home, "Library", "Logs", "docket.log"),
+		executable:    "/Applications/docket",
+		homeDirectory: home,
+		goos:          "darwin",
+		uid:           501,
+		lookPath:      func(string) (string, error) { return "/bin/launchctl", nil },
+		run: func(name string, arguments ...string) (string, error) {
+			*calls = append(*calls, recordedCall{name: name, arguments: arguments})
+			return "", nil
+		},
+		health:    func(string) error { *healthCalls++; return nil },
+		healthTry: 2,
+		healthGap: time.Millisecond,
+	}, calls, healthCalls
+}
+
+func TestServiceLaunchdInstallWritesPlist(t *testing.T) {
+	manager, calls, healthCalls := newDarwinServiceFixture(t)
+	database := filepath.Join(manager.homeDirectory, "data", "docket.sqlite")
+	result, err := runServiceAction(manager, "install", []string{"--database", database})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plistPath := filepath.Join(manager.homeDirectory, "Library", "LaunchAgents", "dev.docket.board.plist")
+	payload, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist := string(payload)
+	for _, expected := range []string{
+		launchdMarker,
+		"<key>Label</key>\n\t<string>dev.docket.board</string>",
+		"<string>/Applications/docket</string>\n\t\t<string>serve</string>",
+		"<string>--public-url</string>\n\t\t<string>http://127.0.0.1:7331</string>",
+		"<key>RunAtLoad</key>\n\t<true/>",
+		"<key>SuccessfulExit</key>\n\t\t<false/>",
+		"<key>Umask</key>\n\t<integer>63</integer>",
+		"<key>StandardOutPath</key>\n\t<string>" + manager.logPath + "</string>",
+		"<key>WorkingDirectory</key>\n\t<string>" + filepath.Dir(database) + "</string>",
+	} {
+		if !strings.Contains(plist, expected) {
+			t.Fatalf("plist missing %q:\n%s", expected, plist)
+		}
+	}
+	decoder := xml.NewDecoder(strings.NewReader(plist))
+	for {
+		if _, err := decoder.Token(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("plist is not well-formed XML: %v", err)
+			}
+			break
+		}
+	}
+	information, err := os.Stat(plistPath)
+	if err != nil || information.Mode().Perm() != 0o600 {
+		t.Fatalf("plist permissions: %v %v", information.Mode(), err)
+	}
+	if _, err := os.Stat(filepath.Dir(manager.logPath)); err != nil {
+		t.Fatalf("log directory was not created: %v", err)
+	}
+	if len(*calls) != 2 || strings.Join((*calls)[0].arguments, " ") != "bootout gui/501/dev.docket.board" || strings.Join((*calls)[1].arguments, " ") != "bootstrap gui/501 "+plistPath {
+		t.Fatalf("launchctl calls: %+v", *calls)
+	}
+	if *healthCalls != 1 {
+		t.Fatalf("install must confirm health once, got %d", *healthCalls)
+	}
+	if result.value["platform"] != "darwin" || result.value["unit"] != plistPath {
+		t.Fatalf("result: %+v", result.value)
+	}
+}
+
+func TestServiceLaunchdStatusLogsAndVerbs(t *testing.T) {
+	manager, calls, _ := newDarwinServiceFixture(t)
+	if _, err := runServiceAction(manager, "install", []string{"--database", filepath.Join(manager.homeDirectory, "data", "docket.sqlite")}); err != nil {
+		t.Fatal(err)
+	}
+	*calls = (*calls)[:0]
+	manager.run = func(name string, arguments ...string) (string, error) {
+		*calls = append(*calls, recordedCall{name: name, arguments: arguments})
+		if len(arguments) > 0 && arguments[0] == "print" {
+			return "gui/501/dev.docket.board = {\n\tstate = running\n\tpid = 4242\n}\n", nil
+		}
+		return "", nil
+	}
+	status, err := runServiceAction(manager, "status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.value["active"] != true || status.value["pid"] != "4242" || status.value["healthy"] != true {
+		t.Fatalf("status: %+v", status.value)
+	}
+	*calls = (*calls)[:0]
+	for action, expected := range map[string]string{
+		"start":   "bootstrap gui/501 " + manager.unitPath(),
+		"stop":    "bootout gui/501/dev.docket.board",
+		"restart": "kickstart -k gui/501/dev.docket.board",
+	} {
+		if _, err := runServiceAction(manager, action, nil); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		if got := strings.Join((*calls)[len(*calls)-1].arguments, " "); got != expected {
+			t.Fatalf("%s ran %q, want %q", action, got, expected)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(manager.logPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manager.logPath, []byte("first\nsecond\nthird\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := runServiceAction(manager, "logs", []string{"--lines", "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logs.value["log"] != "second\nthird" {
+		t.Fatalf("logs: %q", logs.value["log"])
+	}
+	*calls = (*calls)[:0]
+	if _, err := runServiceAction(manager, "uninstall", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 1 || strings.Join((*calls)[0].arguments, " ") != "bootout gui/501/dev.docket.board" {
+		t.Fatalf("uninstall calls: %+v", *calls)
+	}
+	if _, err := os.Stat(manager.unitPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("uninstall must remove the plist")
+	}
+}
+
+func TestServiceLaunchdNotLoadedStatusIsAState(t *testing.T) {
+	manager, _, _ := newDarwinServiceFixture(t)
+	if _, err := runServiceAction(manager, "install", []string{"--database", filepath.Join(manager.homeDirectory, "data", "docket.sqlite")}); err != nil {
+		t.Fatal(err)
+	}
+	manager.run = func(name string, arguments ...string) (string, error) {
+		return "Could not find service \"dev.docket.board\" in domain for user gui: 501", errors.New("exit 113")
+	}
+	status, err := runServiceAction(manager, "status", nil)
+	if err != nil {
+		t.Fatalf("an unloaded agent must report state, not fail: %v", err)
+	}
+	if status.value["active"] != false || status.value["sub_state"] != "not loaded" {
+		t.Fatalf("status: %+v", status.value)
+	}
+}
+
+func TestServiceLaunchdRefusesForeignPlistAndEscapesXML(t *testing.T) {
+	manager, _, _ := newDarwinServiceFixture(t)
+	if err := os.MkdirAll(manager.unitDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manager.unitPath(), []byte("<plist>hand written</plist>\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runServiceAction(manager, "install", []string{"--database", filepath.Join(manager.homeDirectory, "data", "docket.sqlite")}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("a foreign plist must be refused: %v", err)
+	}
+	database := filepath.Join(manager.homeDirectory, "a & b", "docket.sqlite")
+	if _, err := runServiceAction(manager, "install", []string{"--database", database, "--force"}); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(manager.unitPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), "a &amp; b") {
+		t.Fatalf("paths must be XML-escaped:\n%s", payload)
 	}
 }
