@@ -10,6 +10,7 @@ export const ASSIGNEE_BYTES_MAX = 100;
 export const COMMENT_CHARACTERS_MAX = 2000;
 export const ATTACHMENT_BYTES_MAX = 5 * 1024 * 1024;
 export const ATTACHMENTS_MAX = 8;
+export const EPICS_MAX = 64;
 export const ATTACHMENT_TYPES = ["image/png", "image/jpeg", "image/gif"];
 export const DEFAULT_STATUSES = ["To Do", "In Progress", "Blocked", "In Review", "Done"];
 const REQUEST_TIMEOUT_MS = 10000;

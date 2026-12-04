@@ -146,6 +146,7 @@ test("real browser: forms, draft preservation, navigation races, conflicts, resp
       document.getElementById('refresh').click(); true`);
     await browser("wait", "--fn", "window.releaseDelayed !== null");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-general");
     await request(server.origin, "/api/projects/2", "PATCH", { name: "Authoritative release notes", statuses: second.statuses }, second.version);
     await browser("eval", "window.fetch = window.originalFetch; window.releaseDelayed(); true");
     await browser("wait", "--fn", "document.getElementById('project-name').textContent === 'Authoritative release notes'");
@@ -258,7 +259,7 @@ test("workflow editor: preview, inline rows, ordering, bounds, validation, and p
     await browser("click", "#workflow-toggle");
     await check("document.querySelectorAll('.status-name').length === 5 && !document.getElementById('workflow-editor').hidden", "Customize should reveal inline status rows");
     await check("document.querySelectorAll('.status-default').length === 1 && document.querySelector('.status-row:first-child .status-default')?.textContent === 'Default'", "The first status should have one clear default indicator");
-    await check("document.getElementById('workflow-default-help').textContent.includes('New tickets') && document.querySelector('.status-name').getAttribute('aria-describedby').includes('workflow-default-help')", "The default status should explain where new tickets start");
+    await check("!document.getElementById('workflow-default-help') && document.querySelectorAll('#workflow-editor .workflow-hint').length === 1", "Workflow narration must not return; the Default chip states it");
     await check("document.querySelector('.workflow-heading #status-count').textContent === '5 / 12'", "Status capacity should be visible in the section heading");
     await check("document.getElementById('workflow-toggle').textContent.includes('Collapse')", "Expanded workflow should have a clear collapse action");
     await check("document.querySelectorAll('.status-up,.status-down').length === 0", "Arrow buttons should be removed");
@@ -316,6 +317,7 @@ test("workflow editor: preview, inline rows, ordering, bounds, validation, and p
     const defaultTicket = await request(server.origin, "/api/projects/1/tickets", "POST", { title: "Keep this status in use" });
     assert.equal(defaultTicket.status, expected[0], "New tickets should start in the first saved status");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-statuses");
     await check("!document.getElementById('workflow-editor').hidden && document.querySelector('.status-name').value === 'Queued'", "Project settings should open the saved editor directly");
     await browser("fill", ".status-row:first-child .status-name", "Removed name");
     await browser("click", "#save-project");
@@ -431,6 +433,7 @@ test("project actions: copy stable URL, delete-to-archive from settings, and res
     assert.match(await browser("eval", "document.getElementById('project-url').value"), new RegExp(url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     await browser("click", "#close-copy-link");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     await browser("eval", "window.confirm = () => false; true");
     await browser("click", "#archive-project");
     assert.equal((await request(server.origin, `/api/projects/${project.id}`)).archived, false);
@@ -446,6 +449,7 @@ test("project actions: copy stable URL, delete-to-archive from settings, and res
     await browser("open", url);
     await browser("wait", "--fn", "!document.getElementById('archived-banner').hidden");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     await browser("click", "#archive-project");
     await browser("wait", "--fn", "document.getElementById('archived-banner').hidden");
     const restored = await request(server.origin, `/api/projects/${project.id}`);
@@ -720,6 +724,7 @@ test("labels: project vocabulary, ticket selection, board filter, and in-use pro
     })()`), /PASS/);
 
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-labels");
     await browser("fill", "#label-input", " Docs ");
     await browser("click", "#add-label");
     assert.match(await browser("eval", `(() => {
@@ -734,6 +739,7 @@ test("labels: project vocabulary, ticket selection, board filter, and in-use pro
     assert.deepEqual(extended.labels, ["ui", "api", "docs"]);
 
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-labels");
     await browser("eval", `(() => {
       const remove = [...document.querySelectorAll('#label-chips .label-chip')].find(chip => chip.textContent.trim().startsWith('ui'));
       if (!remove) throw new Error('Cannot find the ui label to remove');
@@ -783,6 +789,7 @@ test("project settings: gear entry, delete-to-archive help, cancellation, stale 
       return 'PASS';
     })()`), /PASS/);
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     await browser("wait", "--fn", "document.getElementById('project-dialog').open");
     assert.match(await browser("eval", `(() => {
       const button = document.getElementById('archive-project');
@@ -799,12 +806,16 @@ test("project settings: gear entry, delete-to-archive help, cancellation, stale 
       await browser("screenshot", join(screenshots, "project-settings-desktop.png"));
       await browser("set", "viewport", "1280", "720");
     }
+    await browser("click", "#settings-nav-general");
     await browser("fill", "#project-title", "Unsaved settings name");
     await browser("eval", "window.confirm = message => { window.lastConfirmation = message; return false; }; true");
+    await browser("click", "#settings-nav-danger");
     await browser("click", "#archive-project");
     assert.deepEqual(await request(server.origin, `/api/projects/${project.id}`), project);
+    await browser("click", "#settings-nav-general");
     assert.match(await browser("eval", "document.getElementById('project-title').value"), /Unsaved settings name/);
     await browser("fill", "#project-title", "");
+    await browser("click", "#settings-nav-danger");
     await browser("eval", "window.confirm = message => { window.lastConfirmation = message; return true; }; true");
     await browser("click", "#archive-project");
     await browser("wait", "--fn", "!document.getElementById('project-dialog').open && !document.getElementById('archived-banner').hidden");
@@ -813,6 +824,7 @@ test("project settings: gear entry, delete-to-archive help, cancellation, stale 
     assert.equal(archived.archived, true);
     assert.equal(archived.name, project.name, "Delete should not silently save unsaved settings");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     const changed = await request(server.origin, `/api/projects/${project.id}`, "PATCH", { name: "Updated elsewhere", statuses: archived.statuses }, archived.version);
     await browser("wait", "--fn", "document.getElementById('project-name').textContent === 'Updated elsewhere'");
     await browser("click", "#archive-project");
@@ -821,12 +833,14 @@ test("project settings: gear entry, delete-to-archive help, cancellation, stale 
     assert.equal((await request(server.origin, `/api/projects/${project.id}`)).archived, true);
     await browser("click", "#cancel-project");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     assert.match(await browser("eval", "document.getElementById('archive-project').textContent"), /Restore project/);
     await browser("click", "#archive-project");
     await browser("wait", "--fn", "!document.getElementById('project-dialog').open && document.getElementById('archived-banner').hidden");
     assert.equal((await request(server.origin, `/api/projects/${project.id}`)).archived, false);
     await browser("set", "viewport", "390", "844");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-danger");
     await browser("eval", "document.getElementById('project-lifecycle').scrollIntoView({block:'nearest'}); true");
     assert.match(await browser("eval", `(() => {
       for (const id of ['archive-project', 'save-project', 'cancel-project']) {
@@ -1314,8 +1328,10 @@ test("form focus: white highlights, padded controls, neutral compact frames, key
       })()`), /PASS/);
       if (process.env.DOCKET_SCREENSHOTS) await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, `form-search-focus-${width}-${height}.png`));
       await browser("click", "#project-settings");
+      await browser("click", "#settings-nav-general");
       await focus("#project-title");
       assert.match(await browser("eval", "getComputedStyle(document.activeElement).outlineColor === 'rgb(255, 255, 255)' && getComputedStyle(document.activeElement).paddingLeft === '12px'"), /true/);
+      await browser("click", "#settings-nav-statuses");
       await focus(".status-row:nth-child(1) .status-name");
       await browser("wait", "--fn", "getComputedStyle(document.activeElement.closest('.status-row')).borderColor === 'rgb(255, 255, 255)'");
       assert.match(await browser("eval", `(() => {
@@ -1330,6 +1346,7 @@ test("form focus: white highlights, padded controls, neutral compact frames, key
       await browser("click", "#cancel-project");
     }
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-statuses");
     await browser("fill", ".status-row:nth-child(1) .status-name", "In Progress");
     await browser("click", "#save-project");
     await browser("wait", "--fn", "document.querySelector('.status-row.status-invalid') !== null && getComputedStyle(document.querySelector('.status-row.status-invalid')).borderColor === 'rgb(165, 108, 120)'");
@@ -1495,6 +1512,7 @@ test("workflow rows: whole-row mouse/touch drag, keyboard order, cancellation, s
     await browser("set", "viewport", "1440", "1000");
     await browser("open", `${server.origin}/projects/${project.id}`);
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-statuses");
     assert.equal(await evaluate("document.querySelectorAll('.status-up,.status-down').length"), 0, "Arrow buttons must be replaced, not supplemented");
     await browser("fill", ".status-row:first-child .status-name", "Ideas");
     pointer = await connectNativeDrag(server.origin, browser);
@@ -1522,6 +1540,7 @@ test("workflow rows: whole-row mouse/touch drag, keyboard order, cancellation, s
     assert.deepEqual((await request(server.origin, `/api/projects/${project.id}`)).statuses, ["Build", "Review", "Done", "Ideas"]);
     await browser("set", "viewport", "390", "844");
     await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-statuses");
     // The settings body scrolls; bring the status list into view before measuring touch points.
     await browser("eval", "document.getElementById('workflow-statuses').scrollIntoView({block:'center'}); true");
     await pointer.send("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -1873,6 +1892,63 @@ test("epics: create from the ticket, assign, chip on the board, and filter", { t
       await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "epics-390.png"));
     }
     void loose;
+  } finally {
+    try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("workflow drag: the last status reaches first place in one gesture", { timeout: 90000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-status-top-"));
+  const session = `docket-status-top-${process.pid}`;
+  const server = await startServer(join(directory, "test.sqlite"));
+  const browser = async (...arguments_) => (await execute("agent-browser", ["--session", session, ...arguments_], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout;
+  const evaluate = async expression => {
+    const response = JSON.parse(await browser("eval", expression, "--json"));
+    assert.equal(response.success, true);
+    return response.data.result;
+  };
+  const point = async (selector, where = "center") => evaluate(`(() => {
+    const bounds = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    const y = ${JSON.stringify(where)} === "center" ? bounds.top + bounds.height / 2 : bounds.top - 8;
+    return {x: bounds.left + bounds.width / 2, y};
+  })()`);
+  const order = () => evaluate("[...document.querySelectorAll('.status-name')].map(input => input.value)");
+  let pointer;
+  try {
+    const statuses = ["Queue", "Build", "Review", "Ship", "Done"];
+    const project = await request(server.origin, "/api/projects", "POST", { name: "Top drop", key: "TOP", statuses });
+    await browser("set", "viewport", "1440", "1000");
+    await browser("open", `${server.origin}/projects/${project.id}`);
+    await browser("click", "#project-settings");
+    await browser("click", "#settings-nav-statuses");
+    pointer = await connectNativeDrag(server.origin, browser);
+    const begin = async source => {
+      await pointer.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...source });
+      await pointer.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, ...source });
+      await pointer.send("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, x: source.x, y: source.y - 12 });
+      await browser("wait", ".status-dragging");
+    };
+    const release = async target => {
+      await pointer.send("Input.dispatchMouseEvent", { type: "mouseMoved", buttons: 1, ...target });
+      await delay(60);
+      await pointer.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, ...target });
+      await browser("wait", "--fn", "!document.querySelector('.status-dragging')");
+    };
+    assert.deepEqual(await order(), statuses);
+    // Dragging must not select the row text or an input's contents on the way.
+    await begin(await point(".status-row:last-child .status-name"));
+    assert.equal(await evaluate("window.getSelection().toString().length"), 0, "A drag must not start a document text selection");
+    assert.equal(await evaluate("[...document.querySelectorAll('.status-name')].every(input => input.selectionStart === input.selectionEnd)"), true, "A drag must not highlight status names");
+    await release(await point(".status-row:first-child"));
+    assert.equal(await evaluate("[...document.querySelectorAll('.status-name')].every(input => input.selectionStart === input.selectionEnd)"), true, "A drag must not leave status names selected");
+    assert.deepEqual(await order(), ["Done", "Queue", "Build", "Review", "Ship"], "One gesture must move the last status to first place");
+    // And dropping above the list entirely is unambiguous.
+    await begin(await point(".status-row:last-child .status-name"));
+    await release(await point(".status-row:first-child", "above"));
+    assert.deepEqual(await order(), ["Ship", "Done", "Queue", "Build", "Review"], "Releasing above the list must target the top");
+    await browser("click", "#save-project");
+    await browser("wait", "--fn", "!document.getElementById('project-dialog').open");
+    assert.deepEqual((await request(server.origin, `/api/projects/${project.id}`)).statuses, ["Ship", "Done", "Queue", "Build", "Review"]);
   } finally {
     try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
   }
