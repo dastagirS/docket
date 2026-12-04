@@ -194,6 +194,44 @@ print(json.dumps({"terminal": run([], True), "pipe": run([], False), "forced": r
   assert.equal(JSON.parse(results.forced.stderr).error.code, "unavailable", "--json must force machine-readable diagnostics");
 });
 
+isolatedTest("CLI epics: create, attach, filter, detach, and archive", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-epic-cli-"));
+  const server = await startServer(directory);
+  const command = async (arguments_, expected = 0) => {
+    const result = await cli([...arguments_, "--server", server.origin]);
+    assert.equal(result.code, expected, result.stderr);
+    return JSON.parse(expected ? result.stderr : result.stdout);
+  };
+  try {
+    const project = await command(["project", "create", "--name", "Epics", "--key", "EPIC"]);
+    const scope = ["--project", String(project.id)];
+    const home = await command(["epic", "create", ...scope, "--name", "Checkout", "--description", "Cart and payment"]);
+    assert.equal(home.name, "Checkout");
+    assert.equal(home.version, 1);
+    const duplicate = await command(["epic", "create", ...scope, "--name", "Checkout"], 4);
+    assert.match(duplicate.error.message, /already exists/);
+    const ticket = await command(["ticket", "create", ...scope, "--title", "Implement retries", "--epic", String(home.id)]);
+    assert.equal(ticket.epic_id, home.id);
+    const other = await command(["ticket", "create", ...scope, "--title", "Unrelated"]);
+    assert.equal(other.epic_id, null);
+    assert.deepEqual((await command(["ticket", "list", ...scope, "--epic", String(home.id)])).items.map(item => item.id), [ticket.id]);
+    const moved = await command(["ticket", "update", String(ticket.id), ...scope, "--version", "1", "--epic", "0"]);
+    assert.equal(moved.epic_id, null, "--epic 0 detaches");
+    const reattached = await command(["ticket", "update", String(ticket.id), ...scope, "--version", "2", "--epic", String(home.id)]);
+    assert.equal(reattached.epic_id, home.id);
+    const renamed = await command(["epic", "update", String(home.id), ...scope, "--version", "1", "--name", "Checkout flow"]);
+    assert.equal(renamed.name, "Checkout flow");
+    const archived = await command(["epic", "archive", String(home.id), ...scope, "--version", "2"]);
+    assert.equal(archived.archived, true);
+    assert.deepEqual((await command(["epic", "list", ...scope])).items, [], "Archived epics leave the active list");
+    assert.equal((await command(["epic", "list", ...scope, "--archived"])).items[0].name, "Checkout flow");
+    assert.match((await command(["ticket", "update", String(other.id), ...scope, "--version", "1", "--epic", String(home.id)], 2)).error.message, /Archived epics/);
+    assert.equal((await command(["epic", "restore", String(home.id), ...scope, "--version", "3"])).archived, false);
+  } finally {
+    try { if (server) await stopServer(server.child); } finally { await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
 isolatedTest("CLI ownership: session-scoped writes and the legacy claims migration", { timeout: 60000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "docket-owner-cli-"));
   const server = await startServer(directory);

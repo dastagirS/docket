@@ -37,9 +37,12 @@ const (
 	AttachmentFilenameMax   = 120
 	AttachmentDimensionMax  = 12000
 	SessionBytesMax         = 100
+	EpicsMax                = 64
+	EpicNameBytesMax        = 100
+	EpicDescriptionBytesMax = 2000
 	databasePagesMax        = 131072 // 512 MiB at the required 4096-byte page size; never silently discard history.
 	queryTimeout            = 5 * time.Second
-	schemaVersion           = 6
+	schemaVersion           = 7
 )
 
 var defaultStatuses = []string{"To Do", "In Progress", "Blocked", "In Review", "Done"}
@@ -53,6 +56,17 @@ type Project struct {
 	Version   int64    `json:"version"`
 	CreatedAt string   `json:"created_at"`
 	Archived  bool     `json:"archived"`
+}
+
+// Epic groups tickets by initiative. It is not a work item: no status, no board column.
+type Epic struct {
+	ID          int64  `json:"id"`
+	ProjectID   int64  `json:"project_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Version     int64  `json:"version"`
+	CreatedAt   string `json:"created_at"`
+	Archived    bool   `json:"archived"`
 }
 
 type Ticket struct {
@@ -71,6 +85,7 @@ type Ticket struct {
 	// Ownership is coordination, not authentication: the session label is caller-supplied.
 	OwnerMode    string `json:"owner_mode"`
 	OwnerSession string `json:"owner_session"`
+	EpicID       *int64 `json:"epic_id"`
 }
 
 // Attachment metadata. Image bytes stay in the table but never travel in JSON or events.
@@ -242,9 +257,39 @@ ALTER TABLE tickets ADD COLUMN owner_session TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=6;`); err != nil {
 			return err
 		}
+		version = 6
+	}
+	if version == 6 {
+		if _, err := transaction.ExecContext(ctx, `
+CREATE TABLE epics (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ project_id INTEGER NOT NULL REFERENCES projects(id),
+ name TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
+ version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+ created_at TEXT NOT NULL,
+ archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+ UNIQUE(project_id, name)
+);
+CREATE INDEX epics_project ON epics(project_id, id);
+ALTER TABLE tickets ADD COLUMN epic_id INTEGER REFERENCES epics(id);
+PRAGMA user_version=7;`); err != nil {
+			return err
+		}
 		return transaction.Commit()
 	}
 	_, err = transaction.ExecContext(ctx, `
+CREATE TABLE epics (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ project_id INTEGER NOT NULL REFERENCES projects(id),
+ name TEXT NOT NULL,
+ description TEXT NOT NULL DEFAULT '',
+ version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+ created_at TEXT NOT NULL,
+ archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+ UNIQUE(project_id, name)
+);
+CREATE INDEX epics_project ON epics(project_id, id);
 CREATE TABLE projects (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  name TEXT NOT NULL,
@@ -269,7 +314,8 @@ CREATE TABLE tickets (
  parent_id INTEGER REFERENCES tickets(id) CHECK(parent_id > 0 AND parent_id <> id),
  labels TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(labels)),
  owner_mode TEXT NOT NULL DEFAULT 'open' CHECK(owner_mode IN ('open','scoped')),
- owner_session TEXT NOT NULL DEFAULT ''
+ owner_session TEXT NOT NULL DEFAULT '',
+ epic_id INTEGER REFERENCES epics(id)
 );
 CREATE INDEX tickets_project ON tickets(project_id, id);
 CREATE INDEX tickets_parent ON tickets(project_id,parent_id,id);
@@ -305,7 +351,7 @@ CREATE TABLE attachments (
  created_at TEXT NOT NULL
 );
 CREATE INDEX attachments_ticket ON attachments(ticket_id, id);
-PRAGMA user_version=6;`)
+PRAGMA user_version=7;`)
 	if err != nil {
 		return err
 	}
@@ -385,10 +431,21 @@ func readProject(row rowReader) (Project, error) {
 	return project, nil
 }
 
+const epicColumns = "id,project_id,name,description,version,created_at,archived"
+
+func readEpic(row rowReader) (Epic, error) {
+	var epic Epic
+	err := row.Scan(&epic.ID, &epic.ProjectID, &epic.Name, &epic.Description, &epic.Version, &epic.CreatedAt, &epic.Archived)
+	if errors.Is(err, sql.ErrNoRows) {
+		return epic, notFound
+	}
+	return epic, err
+}
+
 func readTicket(row rowReader) (Ticket, error) {
 	var ticket Ticket
 	var labels string
-	err := row.Scan(&ticket.ID, &ticket.ProjectID, &ticket.Title, &ticket.Description, &ticket.Status, &ticket.Version, &ticket.CreatedAt, &ticket.UpdatedAt, &ticket.Archived, &ticket.Assignee, &ticket.ParentID, &labels, &ticket.OwnerMode, &ticket.OwnerSession)
+	err := row.Scan(&ticket.ID, &ticket.ProjectID, &ticket.Title, &ticket.Description, &ticket.Status, &ticket.Version, &ticket.CreatedAt, &ticket.UpdatedAt, &ticket.Archived, &ticket.Assignee, &ticket.ParentID, &labels, &ticket.OwnerMode, &ticket.OwnerSession, &ticket.EpicID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ticket, notFound
 	}
@@ -404,7 +461,7 @@ func readTicket(row rowReader) (Ticket, error) {
 }
 
 const projectColumns = "id,name,key,statuses,labels,version,created_at,archived"
-const ticketColumns = "id,project_id,title,description,status,version,created_at,updated_at,archived,assignee,parent_id,labels,owner_mode,owner_session"
+const ticketColumns = "id,project_id,title,description,status,version,created_at,updated_at,archived,assignee,parent_id,labels,owner_mode,owner_session,epic_id"
 
 func validText(value string, maximum int, required bool) bool {
 	return utf8.ValidString(value) && len(value) <= maximum && !strings.ContainsRune(value, 0) && (!required || strings.TrimSpace(value) != "")

@@ -36,6 +36,7 @@ Usage:
   docket ticket get|update|archive|restore|history ID [--project PROJECT] [options]
   docket comment list|add TICKET [--project PROJECT] [options]
   docket attachment list|add TICKET [--project PROJECT] [options]
+  docket epic list|create [--project PROJECT] [options]
   docket events list [--project PROJECT] [options]
   docket migrate ownership [--from FILE] [--dry-run] [options]
   docket mcp [options]            serve Docket to an MCP client over stdio
@@ -378,6 +379,20 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 		} else {
 			return command, "", errors.New("Use comment list or comment add")
 		}
+	case "epic":
+		switch action {
+		case "list":
+			list = true
+		case "create":
+			write = true
+			command.method = http.MethodPost
+		case "update", "archive", "restore":
+			needsID = true
+			write = true
+			command.method = http.MethodPatch
+		default:
+			return command, "", errors.New("Use epic list, create, update, archive, or restore")
+		}
 	case "events":
 		if action != "list" {
 			return command, "", errors.New("Use events list")
@@ -413,12 +428,12 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 	flags.SetOutput(io.Discard)
 	flags.Usage = func() {}
 	registerClientFlags(flags, &command)
-	var projectID, version, after, parentID, attachmentID int64
+	var projectID, version, after, parentID, attachmentID, epicID int64
 	var limit int
 	var query, inputPath, labelFilter, filePath, filename string
 	var archived bool
 	fields := map[string]*string{}
-	if noun == "ticket" || noun == "comment" || noun == "events" || noun == "attachment" {
+	if noun == "ticket" || noun == "comment" || noun == "events" || noun == "attachment" || noun == "epic" {
 		flags.Int64Var(&projectID, "project", 0, "Project ID; otherwise look up this folder in ~/.docket/registry.json")
 	}
 	if write && action != "create" && noun != "attachment" {
@@ -436,8 +451,12 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 	if list {
 		flags.Int64Var(&after, "after", 0, "Cursor from a previous page")
 		flags.IntVar(&limit, "limit", pageSizeMax, "Page size, 1–100; one page per command")
+		if noun == "epic" {
+			flags.BoolVar(&archived, "archived", false, "List archived epics instead of active ones")
+		}
 		if noun == "ticket" && action == "list" {
 			flags.StringVar(&query, "q", "", "Substring title search")
+			flags.Int64Var(&epicID, "epic", 0, "Filter tickets belonging to this epic")
 			flags.BoolVar(&archived, "archived", false, "Select archived tickets instead of active tickets")
 			flags.Int64Var(&parentID, "parent", 0, "Filter direct subtickets of this parent")
 			flags.StringVar(&labelFilter, "label", "", "Filter tickets carrying this project label")
@@ -454,11 +473,14 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 			}
 		case "ticket":
 			names = []string{"title", "description", "status", "assignee", "labels"}
+			flags.Int64Var(&epicID, "epic", 0, "Attach to an epic in this project; 0 detaches")
 			if action == "create" {
 				flags.Int64Var(&parentID, "parent", 0, "Create a subticket of an existing top-level ticket")
 			}
 		case "comment":
 			names = []string{"body"}
+		case "epic":
+			names = []string{"name", "description"}
 		}
 		for _, name := range names {
 			description := "Set " + name
@@ -499,7 +521,7 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 	if needsID && identifier <= 0 {
 		return command, "", errors.New("A positive record ID is required before flags")
 	}
-	if noun == "ticket" || noun == "comment" || noun == "events" || noun == "attachment" {
+	if noun == "ticket" || noun == "comment" || noun == "events" || noun == "attachment" || noun == "epic" {
 		if !seen["project"] {
 			binding, _, err := discoverBinding()
 			if err != nil {
@@ -559,6 +581,11 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 			command.path += "/" + strconv.FormatInt(projectID, 10)
 			if noun == "events" {
 				command.path += "/events"
+			} else if noun == "epic" {
+				command.path += "/epics"
+				if needsID {
+					command.path += "/" + strconv.FormatInt(identifier, 10)
+				}
 			} else {
 				command.path += "/tickets"
 				if needsID {
@@ -581,6 +608,11 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 	}
 	if list {
 		parameters := url.Values{"after": {strconv.FormatInt(after, 10)}, "limit": {strconv.Itoa(limit)}}
+		if noun == "epic" {
+			if archived {
+				parameters.Set("archived", "true")
+			}
+		}
 		if noun == "ticket" && action == "list" {
 			parameters.Set("archived", strconv.FormatBool(archived))
 			if query != "" {
@@ -591,6 +623,12 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 			}
 			if labelFilter != "" {
 				parameters.Set("label", labelFilter)
+			}
+			if seen["epic"] {
+				if epicID <= 0 {
+					return command, "", errors.New("--epic must be a positive epic ID")
+				}
+				parameters.Set("epic", strconv.FormatInt(epicID, 10))
 			}
 		}
 		command.path += "?" + parameters.Encode()
@@ -644,6 +682,16 @@ func parseCommand(arguments []string, input io.Reader) (apiCommand, string, erro
 		}
 		if action == "create" && seen["parent"] {
 			body["parent_id"] = json.RawMessage(strconv.FormatInt(parentID, 10))
+		}
+		if seen["epic"] {
+			if epicID < 0 {
+				return command, "", errors.New("--epic must be zero or a positive epic ID")
+			}
+			if epicID == 0 {
+				body["epic_id"] = json.RawMessage("null")
+			} else {
+				body["epic_id"] = json.RawMessage(strconv.FormatInt(epicID, 10))
+			}
 		}
 		if action == "archive" {
 			body["archived"] = json.RawMessage("true")

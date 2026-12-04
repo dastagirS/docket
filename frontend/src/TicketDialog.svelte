@@ -2,10 +2,12 @@
   import { onDestroy, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { renderDescription } from "./markdown";
-  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, LABELS_MAX, LABEL_BYTES_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, labelProblem, normalizeLabel, ownerPath, projectPath, sessionLabel, ticketPath, uploadAttachment, readProject, readTicket, readPage, readAttachment, readComment, readEvent, readCommentResult, dateLabel, type OwnerMode, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
+  import { api, ApiError, errorMessage, ACTIVITY_VISIBLE_MAX, ASSIGNEE_BYTES_MAX, ATTACHMENTS_MAX, ATTACHMENT_BYTES_MAX, ATTACHMENT_TYPES, COMMENT_CHARACTERS_MAX, LABELS_MAX, LABEL_BYTES_MAX, PAGE_SIZE, TICKET_LABELS_MAX, TICKETS_VISIBLE_MAX, attachmentsPath, epicsPath, labelProblem, normalizeLabel, ownerPath, projectPath, sessionLabel, ticketPath, uploadAttachment, readProject, readTicket, readPage, readAttachment, readComment, readEpic, readEvent, readCommentResult, dateLabel, type Epic, type OwnerMode, type Project, type Ticket, type Attachment, type Comment, type ChangeEvent } from "./api";
 
   export let onsaved: (projectID: number) => Promise<void>;
   export let onlabelschanged: (project: Project) => Promise<void>;
+  export let onepicschanged: () => Promise<void>;
+  export let epics: Epic[] = [];
   export let notify: (message: string) => void;
   let dialog: HTMLDialogElement;
   let titleInput: HTMLTextAreaElement;
@@ -27,6 +29,11 @@
   let status = "";
   let assignee = "";
   let labels: string[] = [];
+  let epicID: number | null = null;
+  let epicDraft = "";
+  let epicError = "";
+  let epicEditing = false;
+  let epicAdding = false;
   let labelDraft = "";
   let labelError = "";
   let labelEditing = false;
@@ -77,6 +84,10 @@
     status = loaded?.status ?? initialStatus;
     assignee = loaded?.assignee ?? "";
     labels = [...(loaded?.labels ?? [])];
+    epicID = loaded?.epic_id ?? null;
+    epicDraft = "";
+    epicEditing = false;
+    epicError = "";
     parentID = loaded?.parent_id ?? initialParentID;
     subtickets = [];
     subticketsArchived = false;
@@ -303,6 +314,28 @@
     if (event.key === "Enter") { event.preventDefault(); run(addProjectLabel); }
     if (event.key === "Escape") { event.preventDefault(); labelEditing = false; labelDraft = ""; labelError = ""; }
   }
+  async function createEpic(): Promise<void> {
+    if (pending || epicAdding || !project) return;
+    const name = epicDraft.trim();
+    if (name === "") { epicError = "Enter an epic name."; return; }
+    if (new TextEncoder().encode(name).length > 100) { epicError = "Epic names must fit within 100 UTF-8 bytes."; return; }
+    epicAdding = true;
+    epicError = "";
+    try {
+      const created = await api(epicsPath(project.id), { method: "POST", body: JSON.stringify({ name }) }, readEpic);
+      epicDraft = "";
+      epicEditing = false;
+      epicID = created.id;
+      dirty = true;
+      await onepicschanged();
+    } catch (failure) {
+      epicError = failureMessage(failure);
+    } finally { epicAdding = false; }
+  }
+  function epicKeyPressed(event: KeyboardEvent): void {
+    if (event.key === "Enter") { event.preventDefault(); run(createEpic); }
+    if (event.key === "Escape") { event.preventDefault(); epicEditing = false; epicDraft = ""; epicError = ""; }
+  }
   function toggleLabel(name: string): void {
     if (pending) return;
     if (labels.includes(name)) {
@@ -351,7 +384,7 @@
     try {
       const editing = ticket !== null;
       const headers: Record<string, string> = ticket ? { "If-Match": `"${ticket.version}"` } : { "X-Docket-Session": "" };
-      const saved = await api(ticket ? ticketPath(selected.id, ticket.id) : `${projectPath(selected.id)}/tickets`, { method: ticket ? "PATCH" : "POST", headers, body: JSON.stringify({ title, description, status, assignee, labels, ...(!ticket ? { parent_id: parentID } : {}) }) }, readTicket);
+      const saved = await api(ticket ? ticketPath(selected.id, ticket.id) : `${projectPath(selected.id)}/tickets`, { method: ticket ? "PATCH" : "POST", headers, body: JSON.stringify({ title, description, status, assignee, labels, epic_id: epicID, ...(!ticket ? { parent_id: parentID } : {}) }) }, readTicket);
       ticket = saved;
       assignee = saved.assignee;
       descriptionEditing = false;
@@ -419,6 +452,23 @@
     <label class="sr-only" for="ticket-title">Ticket title</label><textarea id="ticket-title" bind:this={titleInput} bind:value={title} class="ticket-title" rows="2" maxlength="200" required placeholder="What needs to happen?" disabled={pending}></textarea>
     <label class="status-label">Status<select id="ticket-status" bind:value={status} required disabled={pending}>{#each project?.statuses ?? [] as name}<option value={name}>{name}</option>{/each}</select></label>
     <label>Assignee<input id="ticket-assignee" bind:value={assignee} maxlength={ASSIGNEE_BYTES_MAX} placeholder="Unassigned" autocomplete="off" disabled={pending}><small>Free-text name, no account required. Leave empty to unassign.</small></label>
+    <div class="label-field">
+      <label class="epic-field" for="ticket-epic">Epic</label>
+      <select id="ticket-epic" bind:value={epicID} disabled={pending} onchange={() => { dirty = true; }}>
+        <option value={null}>No epic</option>
+        {#each epics as epic (epic.id)}<option value={epic.id}>{epic.name}</option>{/each}
+      </select>
+      {#if !epicEditing}
+        <button type="button" id="new-epic" class="quiet bordered" disabled={pending} onclick={() => { epicEditing = true; epicError = ""; }}><Icon name="plus" /> New epic</button>
+      {:else}
+        <div class="label-add">
+          <input id="epic-input" type="text" bind:value={epicDraft} oninput={() => { epicError = ""; }} onkeydown={epicKeyPressed} maxlength="100" placeholder="e.g. Checkout" autocomplete="off" aria-label="New epic name" disabled={pending || epicAdding}>
+          <button id="epic-save" type="button" class="quiet bordered" disabled={pending || epicAdding} onclick={() => run(createEpic)}>Add epic</button>
+        </div>
+      {/if}
+      {#if epicError}<p id="epic-error" class="form-error" role="alert">{epicError}</p>{/if}
+      <small>Epics group tickets by initiative for filtering. They have no status and never appear as board columns.</small>
+    </div>
     <div class="label-field">
       <span class="field-label" id="ticket-labels-label">Labels</span>
       {#if project?.labels.length}

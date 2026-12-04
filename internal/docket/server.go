@@ -58,6 +58,9 @@ func NewServer(store *Store, publicURL string) (http.Handler, error) {
 	mux.HandleFunc("POST /api/projects", server.createProject)
 	mux.HandleFunc("GET /api/projects/{project}", server.project)
 	mux.HandleFunc("GET /api/projects/{project}/stats", server.projectStats)
+	mux.HandleFunc("GET /api/projects/{project}/epics", server.epics)
+	mux.HandleFunc("POST /api/projects/{project}/epics", server.createEpic)
+	mux.HandleFunc("PATCH /api/projects/{project}/epics/{epic}", server.updateEpic)
 	mux.HandleFunc("PATCH /api/projects/{project}", server.updateProject)
 	mux.HandleFunc("GET /api/projects/{project}/tickets", server.tickets)
 	mux.HandleFunc("POST /api/projects/{project}/tickets", server.createTicket)
@@ -591,6 +594,15 @@ func (server *Server) tickets(writer http.ResponseWriter, request *http.Request)
 		}
 		archiveFilter = value == "true"
 	}
+	epicFilter := int64(0)
+	if value := request.URL.Query().Get("epic"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed <= 0 {
+			server.fail(writer, &problem{400, "epic must be a positive integer"})
+			return
+		}
+		epicFilter = parsed
+	}
 	labelFilter := ""
 	if value := request.URL.Query().Get("label"); value != "" {
 		canonical, ok := normalizeLabel(value)
@@ -600,8 +612,8 @@ func (server *Server) tickets(writer http.ResponseWriter, request *http.Request)
 		}
 		labelFilter = canonical
 	}
-	query := "SELECT " + ticketColumns + " FROM tickets WHERE project_id=? AND id>? AND (?='' OR instr(lower(title),lower(?))>0) AND archived=? AND (?='' OR EXISTS (SELECT 1 FROM json_each(tickets.labels) WHERE value=?))"
-	arguments := []any{projectID, after, search, search, archiveFilter, labelFilter, labelFilter}
+	query := "SELECT " + ticketColumns + " FROM tickets WHERE project_id=? AND id>? AND (?='' OR instr(lower(title),lower(?))>0) AND archived=? AND (?='' OR EXISTS (SELECT 1 FROM json_each(tickets.labels) WHERE value=?)) AND (?=0 OR epic_id=?)"
+	arguments := []any{projectID, after, search, search, archiveFilter, labelFilter, labelFilter, epicFilter, epicFilter}
 	if value, supplied := request.URL.Query()["parent_id"]; supplied {
 		if len(value) != 1 {
 			server.fail(writer, &problem{400, "Supply one positive parent_id"})
@@ -666,6 +678,22 @@ type ticketInput struct {
 	Assignee    *string         `json:"assignee"`
 	Labels      *[]string       `json:"labels"`
 	ParentID    json.RawMessage `json:"parent_id"`
+	EpicID      json.RawMessage `json:"epic_id"`
+}
+
+// parseEpicID distinguishes an absent epic from an explicit null (clear it).
+func parseEpicID(raw json.RawMessage) (*int64, bool, error) {
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	var value *int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, true, &problem{400, "epic_id must be a positive integer or null"}
+	}
+	if value != nil && *value <= 0 {
+		return nil, true, &problem{400, "epic_id must be a positive integer or null"}
+	}
+	return value, true, nil
 }
 
 func validateTicket(input ticketInput) error {
@@ -752,6 +780,19 @@ func (server *Server) createTicket(writer http.ResponseWriter, request *http.Req
 		if !slices.Contains(project.Statuses, status) {
 			return nil, &problem{400, "Status does not belong to this project"}
 		}
+		epicID, epicSupplied, err := parseEpicID(input.EpicID)
+		if err != nil {
+			return nil, err
+		}
+		if epicSupplied && epicID != nil {
+			epic, err := readEpic(transaction.QueryRowContext(request.Context(), "SELECT "+epicColumns+" FROM epics WHERE project_id=? AND id=?", projectID, *epicID))
+			if err != nil {
+				return nil, err
+			}
+			if epic.Archived {
+				return nil, &problem{400, "Archived epics cannot receive new tickets"}
+			}
+		}
 		labels := []string{}
 		if input.Labels != nil {
 			labels, err = validateTicketLabels(*input.Labels, project.Labels)
@@ -779,12 +820,12 @@ func (server *Server) createTicket(writer http.ResponseWriter, request *http.Req
 			return nil, err
 		}
 		createdAt := time.Now().UTC().Format(time.RFC3339Nano)
-		result, err := transaction.ExecContext(request.Context(), "INSERT INTO tickets(project_id,title,description,status,created_at,updated_at,assignee,parent_id,labels,owner_mode,owner_session) VALUES(?,?,?,?,?,?,?,?,?,?,?)", projectID, strings.TrimSpace(*input.Title), description, status, createdAt, createdAt, assignee, parentID, string(storedLabels), ownerMode, caller)
+		result, err := transaction.ExecContext(request.Context(), "INSERT INTO tickets(project_id,title,description,status,created_at,updated_at,assignee,parent_id,labels,owner_mode,owner_session,epic_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", projectID, strings.TrimSpace(*input.Title), description, status, createdAt, createdAt, assignee, parentID, string(storedLabels), ownerMode, caller, epicID)
 		if err != nil {
 			return nil, err
 		}
 		id, err := result.LastInsertId()
-		return Ticket{ID: id, ProjectID: projectID, Title: strings.TrimSpace(*input.Title), Description: description, Status: status, Version: 1, CreatedAt: createdAt, UpdatedAt: createdAt, Assignee: assignee, ParentID: parentID, Labels: labels, OwnerMode: ownerMode, OwnerSession: caller}, err
+		return Ticket{ID: id, ProjectID: projectID, Title: strings.TrimSpace(*input.Title), Description: description, Status: status, Version: 1, CreatedAt: createdAt, UpdatedAt: createdAt, Assignee: assignee, ParentID: parentID, Labels: labels, OwnerMode: ownerMode, OwnerSession: caller, EpicID: epicID}, err
 	})
 	if err != nil {
 		server.fail(writer, err)
@@ -813,7 +854,7 @@ func (server *Server) updateTicket(writer http.ResponseWriter, request *http.Req
 		server.fail(writer, &problem{400, "Parent is fixed at creation; existing tickets cannot be reparented"})
 		return
 	}
-	if input.Title == nil && input.Description == nil && input.Status == nil && input.Archived == nil && input.Assignee == nil && input.Labels == nil {
+	if input.Title == nil && input.Description == nil && input.Status == nil && input.Archived == nil && input.Assignee == nil && input.Labels == nil && len(input.EpicID) == 0 {
 		server.fail(writer, &problem{400, "No ticket fields supplied"})
 		return
 	}
@@ -872,13 +913,29 @@ func (server *Server) updateTicket(writer http.ResponseWriter, request *http.Req
 		if input.Assignee != nil {
 			ticket.Assignee = *input.Assignee
 		}
+		epicID, epicSupplied, err := parseEpicID(input.EpicID)
+		if err != nil {
+			return nil, err
+		}
+		if epicSupplied {
+			if epicID != nil {
+				epic, err := readEpic(transaction.QueryRowContext(request.Context(), "SELECT "+epicColumns+" FROM epics WHERE project_id=? AND id=?", projectID, *epicID))
+				if err != nil {
+					return nil, err
+				}
+				if epic.Archived {
+					return nil, &problem{400, "Archived epics cannot receive tickets"}
+				}
+			}
+			ticket.EpicID = epicID
+		}
 		ticket.Version++
 		ticket.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		storedLabels, err := json.Marshal(ticket.Labels)
 		if err != nil {
 			return nil, err
 		}
-		_, err = transaction.ExecContext(request.Context(), "UPDATE tickets SET title=?,description=?,status=?,version=?,updated_at=?,archived=?,assignee=?,labels=? WHERE project_id=? AND id=?", ticket.Title, ticket.Description, ticket.Status, ticket.Version, ticket.UpdatedAt, ticket.Archived, ticket.Assignee, string(storedLabels), projectID, ticketID)
+		_, err = transaction.ExecContext(request.Context(), "UPDATE tickets SET title=?,description=?,status=?,version=?,updated_at=?,archived=?,assignee=?,labels=?,epic_id=? WHERE project_id=? AND id=?", ticket.Title, ticket.Description, ticket.Status, ticket.Version, ticket.UpdatedAt, ticket.Archived, ticket.Assignee, string(storedLabels), ticket.EpicID, projectID, ticketID)
 		return ticket, err
 	})
 	if err != nil {
@@ -1042,6 +1099,189 @@ func (server *Server) createComment(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	server.send(writer, 201, value)
+}
+
+func (server *Server) epics(writer http.ResponseWriter, request *http.Request) {
+	projectID, _, err := identifiers(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	if _, err := readProject(server.store.database.QueryRowContext(request.Context(), "SELECT "+projectColumns+" FROM projects WHERE id=?", projectID)); err != nil {
+		server.fail(writer, err)
+		return
+	}
+	archived := request.URL.Query().Get("archived") == "true"
+	rows, err := server.store.database.QueryContext(request.Context(), "SELECT "+epicColumns+" FROM epics WHERE project_id=? AND archived=? ORDER BY name LIMIT ?", projectID, archived, EpicsMax)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	defer rows.Close()
+	items := []Epic{}
+	for rows.Next() {
+		epic, err := readEpic(rows)
+		if err != nil {
+			server.fail(writer, err)
+			return
+		}
+		items = append(items, epic)
+	}
+	if err := rows.Err(); err != nil {
+		server.fail(writer, err)
+		return
+	}
+	server.send(writer, 200, map[string]any{"items": items, "next_cursor": int64(0)})
+}
+
+type epicInput struct {
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Archived    *bool   `json:"archived"`
+}
+
+func (server *Server) createEpic(writer http.ResponseWriter, request *http.Request) {
+	projectID, _, err := identifiers(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	var input epicInput
+	if err := decode(writer, request, &input); err != nil {
+		server.fail(writer, err)
+		return
+	}
+	if input.Name == nil {
+		server.fail(writer, &problem{400, "Epic name is required"})
+		return
+	}
+	name := strings.TrimSpace(*input.Name)
+	if !validText(name, EpicNameBytesMax, true) {
+		server.fail(writer, &problem{400, "Epic names must be 1-100 bytes"})
+		return
+	}
+	description := ""
+	if input.Description != nil {
+		description = *input.Description
+	}
+	if !validText(description, EpicDescriptionBytesMax, false) {
+		server.fail(writer, &problem{400, "Epic descriptions must be at most 2000 bytes"})
+		return
+	}
+	if input.Archived != nil {
+		server.fail(writer, &problem{400, "Create epics active; archive them with PATCH"})
+		return
+	}
+	label, err := actor(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	value, err := server.store.mutate(request.Context(), projectID, nil, "epic.created", label, func(transaction *sql.Tx) (any, error) {
+		if _, err := readProject(transaction.QueryRowContext(request.Context(), "SELECT "+projectColumns+" FROM projects WHERE id=?", projectID)); err != nil {
+			return nil, err
+		}
+		var count int
+		if err := transaction.QueryRowContext(request.Context(), "SELECT COUNT(*) FROM epics WHERE project_id=?", projectID).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count >= EpicsMax {
+			return nil, capacity
+		}
+		createdAt := time.Now().UTC().Format(time.RFC3339Nano)
+		result, err := transaction.ExecContext(request.Context(), "INSERT INTO epics(project_id,name,description,version,created_at,archived) VALUES(?,?,?,?,?,0)", projectID, name, description, 1, createdAt)
+		if err != nil {
+			if databaseProblem(err) != nil {
+				return nil, &problem{409, "An epic with that name already exists in this project"}
+			}
+			return nil, err
+		}
+		id, err := result.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		return Epic{ID: id, ProjectID: projectID, Name: name, Description: description, Version: 1, CreatedAt: createdAt, Archived: false}, nil
+	})
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	server.send(writer, 201, value)
+}
+
+func (server *Server) updateEpic(writer http.ResponseWriter, request *http.Request) {
+	projectID, _, err := identifiers(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	epicID, err := strconv.ParseInt(request.PathValue("epic"), 10, 64)
+	if err != nil || epicID <= 0 {
+		server.fail(writer, &problem{400, "Invalid epic ID"})
+		return
+	}
+	version, err := expectedVersion(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	var input epicInput
+	if err := decode(writer, request, &input); err != nil {
+		server.fail(writer, err)
+		return
+	}
+	if input.Name == nil && input.Description == nil && input.Archived == nil {
+		server.fail(writer, &problem{400, "No epic fields supplied"})
+		return
+	}
+	if input.Name != nil {
+		name := strings.TrimSpace(*input.Name)
+		if !validText(name, EpicNameBytesMax, true) {
+			server.fail(writer, &problem{400, "Epic names must be 1-100 bytes"})
+			return
+		}
+		input.Name = &name
+	}
+	if input.Description != nil && !validText(*input.Description, EpicDescriptionBytesMax, false) {
+		server.fail(writer, &problem{400, "Epic descriptions must be at most 2000 bytes"})
+		return
+	}
+	label, err := actor(request)
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	value, err := server.store.mutate(request.Context(), projectID, nil, "epic.updated", label, func(transaction *sql.Tx) (any, error) {
+		epic, err := readEpic(transaction.QueryRowContext(request.Context(), "SELECT "+epicColumns+" FROM epics WHERE project_id=? AND id=?", projectID, epicID))
+		if err != nil {
+			return nil, err
+		}
+		if epic.Version != version {
+			return nil, conflict
+		}
+		if input.Name != nil {
+			epic.Name = *input.Name
+		}
+		if input.Description != nil {
+			epic.Description = *input.Description
+		}
+		if input.Archived != nil {
+			epic.Archived = *input.Archived
+		}
+		epic.Version++
+		if _, err := transaction.ExecContext(request.Context(), "UPDATE epics SET name=?,description=?,archived=?,version=? WHERE project_id=? AND id=?", epic.Name, epic.Description, epic.Archived, epic.Version, projectID, epicID); err != nil {
+			if databaseProblem(err) != nil {
+				return nil, &problem{409, "An epic with that name already exists in this project"}
+			}
+			return nil, err
+		}
+		return epic, nil
+	})
+	if err != nil {
+		server.fail(writer, err)
+		return
+	}
+	server.send(writer, 200, value)
 }
 
 // Attachments carry bytes, so they are read and written outside the JSON codec and never

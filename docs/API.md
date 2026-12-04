@@ -11,6 +11,8 @@ JSON writes require `Content-Type: application/json`; unknown fields, trailing J
 | GET | `/healthz` | Database connectivity |
 | GET, POST | `/api/projects` | List/create projects |
 | GET, PATCH | `/api/projects/{project}` | Read/update project |
+| GET, POST | `/api/projects/{project}/epics` | List/create epics |
+| PATCH | `/api/projects/{project}/epics/{epic}` | Rename, describe, archive, or restore an epic |
 | GET | `/api/projects/{project}/stats` | Ticket counts: `{total, active, archived}` |
 | GET, POST | `/api/projects/{project}/tickets` | List/create tickets |
 | GET, PATCH | `/api/projects/{project}/tickets/{ticket}` | Read/update ticket |
@@ -51,6 +53,10 @@ curl --data-binary @failure.png -H 'Content-Type: application/octet-stream' \
 Image bytes live inside the SQLite database, so one backup file stays complete. Uploads are the raw request body, not JSON: `Content-Type` is ignored and the type is derived from the bytes. PNG, JPEG, and GIF are accepted; SVG and HTML are rejected because they can carry script. Limits: 5 MiB per image, 8 per ticket, 12000 pixels per side, and a 512 MiB database cap that fails closed. `filename` is a display label only (1–120 bytes, no slashes or control characters); nothing is written to the filesystem.
 
 An upload returns `201` with `{id, project_id, ticket_id, filename, content_type, bytes, sha256, actor, created_at, url}` and records an `attachment.created` event. Uploading or deleting an image does **not** bump the ticket version: an image is content, not a state transition, so an open editor is not forced to reload. Deleting records `attachment.deleted` and returns `{deleted: true, attachment: {…}}`.
+
+### Epics
+
+An epic groups tickets by initiative: `{id, project_id, name, description, version, created_at, archived}`. It is not a work item — no status, never a board column — and a ticket references at most one through `epic_id`, which can be set at creation, changed, or cleared with an explicit `null`. Names are unique per project (1–100 bytes, trimmed), descriptions are optional (≤2000 bytes), and a project holds at most 64. Archived epics cannot receive tickets but keep the ones they have. `GET /tickets?epic={id}` filters; `GET /epics?archived=true` lists archived epics. Reassigning or clearing an epic bumps the ticket version like any other change.
 
 ### Ticket ownership
 

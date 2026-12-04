@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
   import ProjectDialog from "./ProjectDialog.svelte";
   import TicketDialog from "./TicketDialog.svelte";
-  import { api, ApiError, errorMessage, PAGE_SIZE, TICKETS_VISIBLE_MAX, projectPath, ticketPath, readPage, readProject, readTicket, readEvent, type Project, type Ticket } from "./api";
+  import { api, ApiError, errorMessage, epicsPath, readEpic, PAGE_SIZE, TICKETS_VISIBLE_MAX, projectPath, ticketPath, readPage, readProject, readTicket, readEvent, type Epic, type Project, type Ticket } from "./api";
 
   const SEARCH_DELAY_MS = 300;
   const NOTIFICATION_DURATION_MS = 10000;
@@ -15,6 +15,9 @@
   let view: "board" | "list" = "board";
   let search = "";
   let labelFilter = "";
+  let epicFilter = "";
+  let epics: Epic[] = [];
+  $: epicNames = Object.fromEntries(epics.map((epic) => [epic.id, epic.name])) as Record<number, string>;
   let cursor = 0;
   let more = false;
   let loadingMore = false;
@@ -117,8 +120,11 @@
   }
   async function loadProject(projectID: number, visibleCount = PAGE_SIZE): Promise<boolean> {
     finishTicketDrag();
-    // A label filter belongs to one project's vocabulary; carrying it across projects would hide every ticket.
-    if (project && project.id !== projectID && labelFilter) labelFilter = "";
+    // Filters belong to one project's vocabulary; carrying them across projects would hide every ticket.
+    if (project && project.id !== projectID) {
+      if (labelFilter) labelFilter = "";
+      if (epicFilter) epicFilter = "";
+    }
     const currentGeneration = ++generation;
     loadingProject = true;
     try {
@@ -126,21 +132,23 @@
       // Capture the cursor before the snapshot so mutations racing its reads remain visible to the next poll.
       const feed = await api(`${projectPath(projectID)}/events?tail=true&limit=1`, {}, readPage(readEvent));
       if (currentGeneration !== generation) return false;
-      const [loaded, firstPage] = await Promise.all([
+      const [loaded, firstPage, loadedEpics] = await Promise.all([
         api(projectPath(projectID), {}, readProject),
-        api(`${projectPath(projectID)}/tickets?archived=${archiveFilter}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}`, {}, readPage(readTicket)),
+        api(`${projectPath(projectID)}/tickets?archived=${archiveFilter}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}&epic=${encodeURIComponent(epicFilter)}`, {}, readPage(readTicket)),
+        api(epicsPath(projectID), {}, readPage(readEpic)),
       ]);
       let page = firstPage;
       const loadedTickets = [...page.items];
       const pageCount = Math.min(Math.max(1, Math.ceil(visibleCount / PAGE_SIZE)), TICKETS_VISIBLE_MAX / PAGE_SIZE);
       for (let i = 1; i < pageCount && page.items.length === PAGE_SIZE; i++) {
         if (currentGeneration !== generation) return false;
-        page = await api(`${projectPath(projectID)}/tickets?after=${page.next_cursor}&archived=${archiveFilter}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}`, {}, readPage(readTicket));
+        page = await api(`${projectPath(projectID)}/tickets?after=${page.next_cursor}&archived=${archiveFilter}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}&epic=${encodeURIComponent(epicFilter)}`, {}, readPage(readTicket));
         loadedTickets.push(...page.items);
       }
       if (currentGeneration !== generation) return false;
       if (!project || project.id !== loaded.id || project.archived !== loaded.archived) showArchived = loaded.archived;
       project = loaded;
+      epics = loadedEpics.items.filter((epic) => !epic.archived);
       tickets = loadedTickets;
       eventCursor = feed.next_cursor;
       cursor = page.next_cursor;
@@ -221,7 +229,7 @@
     const currentGeneration = generation;
     loadingMore = true;
     try {
-      const page = await api(`${projectPath(project.id)}/tickets?after=${cursor}&archived=${showArchivedTickets}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}`, {}, readPage(readTicket));
+      const page = await api(`${projectPath(project.id)}/tickets?after=${cursor}&archived=${showArchivedTickets}&q=${encodeURIComponent(search)}&label=${encodeURIComponent(labelFilter)}&epic=${encodeURIComponent(epicFilter)}`, {}, readPage(readTicket));
       if (currentGeneration !== generation) return;
       const existing = new Set(tickets.map((ticket) => ticket.id));
       tickets = [...tickets, ...page.items.filter((ticket) => !existing.has(ticket.id))].slice(0, TICKETS_VISIBLE_MAX);
@@ -273,7 +281,7 @@
     <div class="view-switch" aria-label="Ticket view"><button id="board-view" aria-pressed={view === "board"} onclick={() => { view = "board"; }}><Icon name="board" /> Board</button><button id="list-view" aria-pressed={view === "list"} onclick={() => { view = "list"; }}><Icon name="list" /> List</button></div>
     <div class="view-switch" aria-label="Ticket visibility"><button id="active-tickets" aria-pressed={!showArchivedTickets} onclick={() => run(() => ticketVisibility(false))}>Active</button><button id="archived-tickets" aria-pressed={showArchivedTickets} onclick={() => run(() => ticketVisibility(true))}><Icon name="archive" /> Archived</button></div>
     <span id="ticket-count" class="muted">{tickets.length}{more ? "+" : ""} {tickets.length === 1 && !more ? "ticket" : "tickets"}</span>
-    <div class="toolbar-right"><label class="filter-label"><span class="sr-only">Filter by label</span><select id="label-filter" bind:value={labelFilter} disabled={loadingProject} onchange={() => { if (project) run(() => loadProject(project!.id)); }}><option value="">All labels</option>{#each project?.labels ?? [] as label (label)}<option value={label}>{label}</option>{/each}</select></label><label class="search-label"><Icon name="search" /><input id="search" type="search" placeholder="Search tickets…" aria-label="Search tickets" maxlength="200" bind:value={search} oninput={searchChanged}></label><button id="refresh" class="quiet" aria-label="Refresh tickets" onclick={() => run(refresh)}><Icon name="refresh" /> Refresh</button></div>
+    <div class="toolbar-right"><label class="filter-label"><span class="sr-only">Filter by epic</span><select id="epic-filter" bind:value={epicFilter} disabled={loadingProject} onchange={() => { if (project) run(() => loadProject(project!.id)); }}><option value="">All epics</option>{#each epics as epic (epic.id)}<option value={String(epic.id)}>{epic.name}</option>{/each}</select></label><label class="filter-label"><span class="sr-only">Filter by label</span><select id="label-filter" bind:value={labelFilter} disabled={loadingProject} onchange={() => { if (project) run(() => loadProject(project!.id)); }}><option value="">All labels</option>{#each project?.labels ?? [] as label (label)}<option value={label}>{label}</option>{/each}</select></label><label class="search-label"><Icon name="search" /><input id="search" type="search" placeholder="Search tickets…" aria-label="Search tickets" maxlength="200" bind:value={search} oninput={searchChanged}></label><button id="refresh" class="quiet" aria-label="Refresh tickets" onclick={() => run(refresh)}><Icon name="refresh" /> Refresh</button></div>
   </div>
   <section id="welcome" class="welcome" hidden={!!project}><span class="welcome-mark">d</span><h2>Your work, in one place.</h2><p>A small board. A clear next step.<br>Create a project to start keeping track.</p><button id="welcome-new" class="primary" onclick={() => projectDialog.open(null)}><Icon name="plus" /> Create a project</button><span class="welcome-note">Simple by design. Yours to host.</span></section>
   <section id="content" aria-label="Tickets" class={view} aria-busy={loadingProject || movingTicketID !== null} hidden={!project}>
@@ -291,6 +299,7 @@
                   <div class="card-top"><span class="mono">{project.key}-{ticket.id}</span><Icon name="arrow-up-right" /></div>
                   <div class="card-title">{ticket.title}</div>
                   {#if ticket.parent_id !== null}<span id={`card-parent-${ticket.id}`} class="card-parent">Subticket of {project.key}-{ticket.parent_id}</span>{/if}
+                  {#if ticket.epic_id !== null && epicNames[ticket.epic_id]}<div class="card-labels"><span class="epic-chip small">{epicNames[ticket.epic_id]}</span></div>{/if}
                   {#if ticket.labels.length}<div class="card-labels">{#each ticket.labels as label (label)}<span class="label-chip small">{label}</span>{/each}</div>{/if}
                   <div class="card-footer"><Icon name="clock" />{new Date(ticket.updated_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}{#if ticket.assignee}<span id={`card-assignee-${ticket.id}`} class="card-assignee" title={`Assigned to ${ticket.assignee}`}><Icon name="user" /><span>{ticket.assignee}</span></span>{/if}</div>
                 </button>
@@ -314,4 +323,4 @@
 <div id="notification" role="status" aria-live="polite" hidden={!notification}>{notification}</div>
 <dialog id="copy-link-dialog" class="project-dialog" bind:this={copyDialog}><form method="dialog"><div class="dialog-heading"><h2>Project URL</h2><button id="close-copy-link" class="icon-button" aria-label="Close project URL"><Icon name="close" /></button></div><p class="muted">Automatic copying is unavailable. Copy the selected link.</p><label>Project URL<input id="project-url" bind:this={copyInput} value={copyLink} readonly></label></form></dialog>
 <ProjectDialog bind:this={projectDialog} onsaved={projectSaved} onarchived={projectArchived} {notify} />
-<TicketDialog bind:this={ticketDialog} onsaved={async (projectID) => { if (project?.id === projectID) await loadProject(projectID, tickets.length); }} onlabelschanged={labelsChanged} {notify} />
+<TicketDialog bind:this={ticketDialog} onsaved={async (projectID) => { if (project?.id === projectID) await loadProject(projectID, tickets.length); }} onlabelschanged={labelsChanged} onepicschanged={async () => { if (project) await loadProject(project.id, tickets.length); }} {epics} {notify} />

@@ -29,6 +29,7 @@ Tools, all JSON in and JSON out:
 | --- | --- |
 | `doctor` | health check |
 | `project_list`, `project_get` | discovery and the project's statuses/labels |
+| `epic_list`, `epic_create` | group tickets by initiative; `ticket_create`/`ticket_update` take `epic_id`, `ticket_list` filters by it |
 | `ticket_list`, `ticket_get` | read tickets with live versions |
 | `ticket_create`, `ticket_update`, `ticket_comment` | writes; updates and comments need `version` |
 | `ticket_history`, `events_list` | audit trail; nothing is acknowledged or persisted |

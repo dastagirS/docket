@@ -84,6 +84,18 @@ docket events list --project "$project_id" --server "$docket_url" --after "$curs
 
 New comments must be nonblank and at most 2,000 Unicode code points. Existing longer comments remain readable. A comment advances the ticket's version, returned as `ticket_version`. Event reads do not acknowledge anything or persist a cursor. They do not authorize work, start agents, or update the separate Pi integration's delivery/ownership state.
 
+## Epics
+
+An epic groups tickets by initiative; it has no status and never becomes a board column. Keep titles plain and attach the epic instead of prefixing titles with an area name.
+
+```sh
+docket epic list --project "$project_id" --server "$docket_url"
+docket epic create --project "$project_id" --server "$docket_url" --name "Checkout" --description "Cart and payment"
+docket ticket create --project "$project_id" --server "$docket_url" --title "Implement the retry policy" --epic 3
+docket ticket list --project "$project_id" --server "$docket_url" --epic 3
+docket ticket update 12 --project "$project_id" --server "$docket_url" --version 4 --epic 0   # detach
+```
+
 ## Ownership
 
 Tickets are `open` (any session may edit) or `scoped` to one session label. Pass `--session` (or set `DOCKET_SESSION`) on writes; a scoped ticket refuses other sessions with exit 4 and names its owner. Comments and attachments stay open to everyone. `docket migrate ownership [--from FILE] [--dry-run]` converts legacy local Pi claims into server-side ownership once, and never overwrites a ticket already scoped elsewhere.

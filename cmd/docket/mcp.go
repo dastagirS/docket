@@ -234,6 +234,18 @@ func (m mcp) run(name string, arguments map[string]any) ([]byte, error) {
 		return m.request(apiCommand{method: "GET", path: fmt.Sprintf("/api/projects?after=%d&limit=%d", after, limit)})
 	case "project_get":
 		return m.request(apiCommand{method: "GET", path: fmt.Sprintf("/api/projects/%d", project)})
+	case "epic_list":
+		return m.request(apiCommand{method: "GET", path: fmt.Sprintf("/api/projects/%d/epics", project)})
+	case "epic_create":
+		name, err := requiredText(arguments, "name")
+		if err != nil {
+			return nil, err
+		}
+		body := map[string]any{"name": name}
+		if description, ok := arguments["description"].(string); ok {
+			body["description"] = description
+		}
+		return m.write(apiCommand{method: "POST", path: fmt.Sprintf("/api/projects/%d/epics", project)}, body, 201)
 	case "ticket_list":
 		return m.ticketList(project, arguments)
 	case "ticket_get":
@@ -352,6 +364,13 @@ func (m mcp) ticketList(project int64, arguments map[string]any) ([]byte, error)
 		}
 		parameters += "&parent_id=" + strconv.FormatInt(parent, 10)
 	}
+	if value, ok := arguments["epic_id"]; ok {
+		epic, err := positive(value, "epic_id")
+		if err != nil {
+			return nil, err
+		}
+		parameters += "&epic=" + strconv.FormatInt(epic, 10)
+	}
 	return m.request(apiCommand{method: "GET", path: parameters})
 }
 
@@ -381,6 +400,17 @@ func (m mcp) ticketCreate(project int64, arguments map[string]any) ([]byte, erro
 		}
 		body["parent_id"] = parent
 	}
+	if value, ok := arguments["epic_id"]; ok {
+		number, ok := value.(float64)
+		if !ok || number < 0 || number != float64(int64(number)) {
+			return nil, errors.New("epic_id must be zero or a positive integer")
+		}
+		if number == 0 {
+			body["epic_id"] = nil
+		} else {
+			body["epic_id"] = int64(number)
+		}
+	}
 	return m.write(apiCommand{method: "POST", path: fmt.Sprintf("/api/projects/%d/tickets", project)}, body, 0)
 }
 
@@ -404,6 +434,17 @@ func (m mcp) ticketUpdate(project int64, arguments map[string]any) ([]byte, erro
 	}
 	if archived, ok := arguments["archived"].(bool); ok {
 		body["archived"] = archived
+	}
+	if value, ok := arguments["epic_id"]; ok {
+		number, ok := value.(float64)
+		if !ok || number < 0 || number != float64(int64(number)) {
+			return nil, errors.New("epic_id must be zero or a positive integer")
+		}
+		if number == 0 {
+			body["epic_id"] = nil
+		} else {
+			body["epic_id"] = int64(number)
+		}
 	}
 	if len(body) == 0 {
 		return nil, errors.New("Supply at least one field to update")
@@ -564,10 +605,12 @@ func mcpTools() []mcpTool {
 		{Name: "doctor", Description: "Check that Docket is reachable and healthy.", InputSchema: schema(nil, nil)},
 		{Name: "project_list", Description: "List projects on this Docket server.", InputSchema: schema(map[string]any{"after": afterSchema(), "limit": limitSchema()}, nil)},
 		{Name: "project_get", Description: "Read one project, including its statuses and labels.", InputSchema: schema(map[string]any{"project_id": projectSchema()}, nil)},
-		{Name: "ticket_list", Description: "List tickets. Defaults to active tickets on the resolved project.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "after": afterSchema(), "limit": limitSchema(), "archived": map[string]any{"type": "boolean"}, "query": map[string]any{"type": "string"}, "label": map[string]any{"type": "string"}, "parent_id": map[string]any{"type": "integer"}, "parent_only": nil}, nil)},
+		{Name: "epic_list", Description: "List the project's epics. Tickets reference an epic to group work by initiative.", InputSchema: schema(map[string]any{"project_id": projectSchema()}, nil)},
+		{Name: "epic_create", Description: "Create a project epic. Tickets then reference it by epic_id; epics have no status and never appear as board columns.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}}, []string{"name"})},
+		{Name: "ticket_list", Description: "List tickets. Defaults to active tickets on the resolved project.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "after": afterSchema(), "limit": limitSchema(), "archived": map[string]any{"type": "boolean"}, "query": map[string]any{"type": "string"}, "label": map[string]any{"type": "string"}, "parent_id": map[string]any{"type": "integer"}, "epic_id": map[string]any{"type": "integer"}}, nil)},
 		{Name: "ticket_get", Description: "Read one ticket, its current version, and its ownership.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "ticket_id": ticketSchema()}, []string{"ticket_id"})},
-		{Name: "ticket_create", Description: "Create a ticket on the resolved project. Creating does not claim work; the new ticket is scoped to this session.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "assignee": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_id": map[string]any{"type": "integer"}}, []string{"title"})},
-		{Name: "ticket_update", Description: "Update a ticket. Requires the current version from a read; scoped tickets accept only their owning session.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "ticket_id": ticketSchema(), "version": map[string]any{"type": "integer"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "assignee": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "archived": map[string]any{"type": "boolean"}}, []string{"ticket_id", "version"})},
+		{Name: "ticket_create", Description: "Create a ticket on the resolved project. Creating does not claim work; the new ticket is scoped to this session.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "assignee": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "parent_id": map[string]any{"type": "integer"}, "epic_id": map[string]any{"type": "integer"}}, []string{"title"})},
+		{Name: "ticket_update", Description: "Update a ticket. Requires the current version from a read; scoped tickets accept only their owning session.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "ticket_id": ticketSchema(), "version": map[string]any{"type": "integer"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "assignee": map[string]any{"type": "string"}, "labels": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "archived": map[string]any{"type": "boolean"}, "epic_id": map[string]any{"type": "integer"}}, []string{"ticket_id", "version"})},
 		{Name: "ticket_comment", Description: "Append a comment. Requires the current version. Comments stay open on scoped tickets.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "ticket_id": ticketSchema(), "version": map[string]any{"type": "integer"}, "body": map[string]any{"type": "string"}}, []string{"ticket_id", "version", "body"})},
 		{Name: "ticket_history", Description: "Read a ticket's immutable change history.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "ticket_id": ticketSchema(), "after": afterSchema(), "limit": limitSchema()}, []string{"ticket_id"})},
 		{Name: "events_list", Description: "Read one page of project events. Nothing is acknowledged or persisted.", InputSchema: schema(map[string]any{"project_id": projectSchema(), "after": afterSchema(), "limit": limitSchema()}, nil)},

@@ -687,6 +687,7 @@ test("labels: project vocabulary, ticket selection, board filter, and in-use pro
       return 'PASS';
     })()`), /PASS/);
     await browser("fill", "#ticket-title", "Tagged ticket");
+    await browser("eval", "document.querySelector('.label-chip.selectable').scrollIntoView({block:'center'}); true");
     await browser("click", ".label-chip.selectable");
     assert.match(await browser("eval", `(() => {
       const chip = document.querySelector('.label-chip.selectable');
@@ -1745,6 +1746,7 @@ test("ticket labels: add the first project label from the ticket dialog", { time
       if (document.querySelector('#ticket-labels-label').nextElementSibling?.tagName !== 'BUTTON') throw new Error('The add control must replace the empty sentence');
       return 'PASS';
     })()`), /PASS/);
+    await browser("eval", "document.getElementById('ticket-add-label').scrollIntoView({block:'center'}); true");
     await browser("click", "#ticket-add-label");
     await browser("fill", "#ticket-label-input", " Review ");
     await browser("click", "#ticket-label-save");
@@ -1829,6 +1831,52 @@ test("ownership: browser-created tickets stay open, scoping locks edits, and the
     assert.equal((await send(`/api/projects/${project.id}/tickets/${ticket.id}`, "PATCH", { status: "Done" }, { "If-Match": `"${reopened.version}"`, "X-Docket-Session": "pi/intruder" })).status, 200);
     const history = await request(server.origin, `/api/projects/${project.id}/tickets/${ticket.id}/history`);
     assert.ok(history.items.filter(item => item.kind === "ticket.owner_changed").length >= 2, "Ownership changes must be recorded");
+  } finally {
+    try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test("epics: create from the ticket, assign, chip on the board, and filter", { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "docket-epic-ui-"));
+  const session = `docket-epic-ui-${process.pid}`;
+  const server = await startServer(join(directory, "test.sqlite"));
+  const browser = async (...arguments_) => (await execute("agent-browser", ["--session", session, ...arguments_], { timeout: commandTimeoutMs, maxBuffer: outputBytesMax })).stdout;
+  try {
+    const project = await request(server.origin, "/api/projects", "POST", { name: "Epics", key: "EPIC" });
+    const classic = await request(server.origin, `/api/projects/${project.id}/tickets`, "POST", { title: "Implement the retry policy" });
+    const loose = await request(server.origin, `/api/projects/${project.id}/tickets`, "POST", { title: "Unrelated chore" });
+    await browser("open", `${server.origin}/projects/${project.id}`);
+    await browser("click", `[data-ticket-id="${classic.id}"]`);
+    await browser("wait", "--fn", "document.getElementById('ticket-epic') !== null");
+    assert.match(await browser("eval", `[...document.getElementById('ticket-epic').options].map(o => o.textContent).join(',') === 'No epic' ? 'PASS' : 'FAIL'`), /PASS/);
+    await browser("click", "#new-epic");
+    await browser("fill", "#epic-input", "Checkout");
+    await browser("click", "#epic-save");
+    await browser("wait", "--fn", "document.getElementById('ticket-epic').value !== '' && document.getElementById('ticket-epic').selectedOptions[0].textContent === 'Checkout'");
+    const created = await request(server.origin, `/api/projects/${project.id}/epics`);
+    assert.deepEqual(created.items.map(epic => epic.name), ["Checkout"]);
+    await browser("click", "#save-ticket");
+    await browser("wait", "--fn", "!document.getElementById('save-ticket').disabled");
+    await browser("click", "#close-ticket");
+    await browser("wait", "--fn", "!document.getElementById('ticket-dialog').open");
+    const saved = await request(server.origin, `/api/projects/${project.id}/tickets/${classic.id}`);
+    assert.equal(saved.epic_id, created.items[0].id);
+    assert.equal(saved.title, "Implement the retry policy", "The title stays clean: no area prefix");
+    // The board chip names the epic, and the toolbar filter narrows to it.
+    await browser("wait", "--fn", "document.querySelector('[data-ticket-id=\"" + classic.id + "\"] .epic-chip')?.textContent === 'Checkout'");
+    assert.match(await browser("eval", `[...document.getElementById('epic-filter').options].map(o => o.textContent).join(',') === 'All epics,Checkout' ? 'PASS' : 'FAIL'`), /PASS/);
+    await browser("eval", `(() => { const select = document.getElementById('epic-filter'); select.value = select.options[1].value; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await browser("wait", "--fn", `document.querySelectorAll('[data-ticket-id]').length === 1 && document.querySelector('[data-ticket-id]').getAttribute('data-ticket-id') === '${classic.id}'`);
+    assert.equal((await request(server.origin, `/api/projects/${project.id}/tickets?epic=${created.items[0].id}`)).items.length, 1);
+    assert.equal((await request(server.origin, `/api/projects/${project.id}/tickets`)).items.length, 2, "The filter must not delete or archive anything");
+    if (process.env.DOCKET_SCREENSHOTS) {
+      await mkdir(process.env.DOCKET_SCREENSHOTS, { recursive: true });
+      await browser("eval", "document.getElementById('epic-filter').scrollIntoView({block:'center'}); true");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "epics-1440.png"));
+      await browser("set", "viewport", "390", "844");
+      await browser("screenshot", join(process.env.DOCKET_SCREENSHOTS, "epics-390.png"));
+    }
+    void loose;
   } finally {
     try { await browser("close"); } finally { await stopServer(server); await rm(directory, { recursive: true, force: true }); }
   }

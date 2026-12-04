@@ -25,6 +25,15 @@ export interface Project {
   archived: boolean;
 }
 export type OwnerMode = "open" | "scoped";
+export interface Epic {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string;
+  version: number;
+  created_at: string;
+  archived: boolean;
+}
 export interface Ticket {
   id: number;
   project_id: number;
@@ -40,6 +49,7 @@ export interface Ticket {
   labels: string[];
   owner_mode: OwnerMode;
   owner_session: string;
+  epic_id: number | null;
 }
 export interface Comment {
   id: number;
@@ -109,12 +119,17 @@ export function readProject(value: unknown): Project {
   if (typeof item.archived !== "boolean") throw new Error("Invalid project archive state");
   return { id: integer(item.id), name: text(item.name), key: text(item.key), statuses: item.statuses.map(text), labels: labelList(item.labels, LABELS_MAX), version: integer(item.version), created_at: text(item.created_at), archived: item.archived };
 }
+export function readEpic(value: unknown): Epic {
+  const item = record(value);
+  if (typeof item.archived !== "boolean") throw new Error("Invalid epic archive state");
+  return { id: integer(item.id), project_id: integer(item.project_id), name: text(item.name), description: text(item.description), version: integer(item.version), created_at: text(item.created_at), archived: item.archived };
+}
 export function readTicket(value: unknown): Ticket {
   const item = record(value);
   if (typeof item.archived !== "boolean") throw new Error("Invalid ticket archive state");
   const ownerMode = text(item.owner_mode);
   if (ownerMode !== "open" && ownerMode !== "scoped") throw new Error("Invalid ticket ownership mode");
-  return { id: integer(item.id), project_id: integer(item.project_id), title: text(item.title), description: text(item.description), status: text(item.status), version: integer(item.version), created_at: text(item.created_at), updated_at: text(item.updated_at), archived: item.archived, assignee: text(item.assignee), parent_id: item.parent_id === null ? null : integer(item.parent_id), labels: labelList(item.labels, TICKET_LABELS_MAX), owner_mode: ownerMode, owner_session: text(item.owner_session) };
+  return { id: integer(item.id), project_id: integer(item.project_id), title: text(item.title), description: text(item.description), status: text(item.status), version: integer(item.version), created_at: text(item.created_at), updated_at: text(item.updated_at), archived: item.archived, assignee: text(item.assignee), parent_id: item.parent_id === null ? null : integer(item.parent_id), labels: labelList(item.labels, TICKET_LABELS_MAX), owner_mode: ownerMode, owner_session: text(item.owner_session), epic_id: item.epic_id === null ? null : integer(item.epic_id) };
 }
 export function readAttachment(value: unknown): Attachment {
   const item = record(value);
@@ -171,5 +186,7 @@ export function attachmentsPath(projectID: number, ticketID: number): string { r
 export function uploadAttachment(projectID: number, ticketID: number, file: File): Promise<Attachment> {
   return api(`${attachmentsPath(projectID, ticketID)}?filename=${encodeURIComponent(file.name || "image")}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file }, readAttachment);
 }
+export function epicsPath(projectID: number): string { return `${projectPath(projectID)}/epics`; }
+export function epicPath(projectID: number, epicID: number): string { return `${epicsPath(projectID)}/${epicID}`; }
 export function ownerPath(projectID: number, ticketID: number): string { return `${ticketPath(projectID, ticketID)}/owner`; }
 export function dateLabel(value: string): string { return new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }); }
