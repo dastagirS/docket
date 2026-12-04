@@ -96,9 +96,19 @@ jobs:
           codesign --verify --strict "$RUNNER_TEMP/docket-build/docket"
       - name: Native macOS vulnerability checks
         if: runner.os == 'macOS' && !inputs.upload_release_assets
+        env:
+          GOBIN: ${{ runner.temp }}/docket-tools
         run: |
-          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -scan=package -test -tags 'netgo,osusergo,sqlite_omit_load_extension' ./...
-          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -mode=binary "$RUNNER_TEMP/docket-build/docket"
+          mkdir -p "$GOBIN"
+          # Fetch the scanner once, retrying the module proxy: a runner network blip must not
+          # fail the job, and the scans below still run exactly once and still fail on findings.
+          for attempt in 1 2 3; do
+            if go install golang.org/x/vuln/cmd/govulncheck@v1.9.0; then break; fi
+            if [ "$attempt" = 3 ]; then echo "Could not install govulncheck after 3 attempts" >&2; exit 1; fi
+            sleep "$((attempt * 10))"
+          done
+          "$GOBIN/govulncheck" -scan=package -test -tags 'netgo,osusergo,sqlite_omit_load_extension' ./...
+          "$GOBIN/govulncheck" -mode=binary "$RUNNER_TEMP/docket-build/docket"
       - name: Go tests, race detection, vet, and frontend type checks
         if: runner.os == 'Linux' && !inputs.upload_release_assets
         run: make test
