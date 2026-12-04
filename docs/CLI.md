@@ -135,6 +135,7 @@ These commands do not parse server configuration, contact HTTP, or open SQLite. 
 | `events list --project ID` | Read one page of durable project events |
 | `migrate ownership` | Turn legacy local Pi claims into server-side ticket ownership |
 | `mcp` | Serve the same operations to an MCP client over stdio |
+| `service install|status|start|stop|restart|logs|uninstall` | Manage one user systemd unit for this executable |
 | `serve` | Server/backup mode; see `docket serve --help` |
 
 Use the specific command's `--help` to discover flags. IDs are positive numeric IDs, not project keys or ticket references. Ticket/comment/event commands require either explicit `--project` or a folder binding in the home registry. Existing-record mutations still require explicit `--version`.
@@ -159,6 +160,12 @@ docket ticket update 12 --project 3 --version 9 --assignee ''
 docket ticket archive 12 --project 3 --version 10
 docket ticket restore 12 --project 3 --version 11
 ```
+
+## Service management
+
+`docket service install` writes `~/.config/systemd/user/docket.service` (marker-owned), runs `systemctl --user daemon-reload`, then `enable --now`, and waits for `/healthz` before reporting success. Defaults: database `~/.local/share/docket/docket.sqlite`, listen `127.0.0.1:7331`, public URL derived from the listen address; a non-loopback listener needs an explicit `--public-url`. It creates the database directory (0700), refuses a database path that is not a regular file owned by you, and refuses a `docket.service` it did not write unless `--force` backs the old file up as `docket.service.bak-TIMESTAMP` first. `--dry-run` prints the unit and writes nothing.
+
+`status` shows systemd state plus a health probe, `start`/`stop`/`restart` act on the installed unit (`restart` waits for health), `logs --lines N` reads the user journal (1–2000), and `uninstall` disables, stops, and removes a unit this command wrote. No sudo, no system-wide units, Linux/systemd only; other platforms get a clear refusal.
 
 ## MCP server
 

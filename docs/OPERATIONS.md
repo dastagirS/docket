@@ -6,6 +6,8 @@ For everyday commands, see [CLI](CLI.md). For release automation and installatio
 
 ## Run the service
 
+Run `docket service install` to create and start a user systemd unit for the executable you invoke; `docket service status|restart|logs|uninstall` manage it afterwards. The unit is marker-owned, and an existing hand-written `docket.service` is refused unless `--force` backs it up first. This is Linux/systemd only and never uses sudo.
+
 Requires Docker/BuildKit and Make to build. Pinned builders supply Node 24, Go 1.27.4, and the C compiler; no host Node/Go/compiler installation is needed. The output is a baseline Linux amd64 executable, verified under QEMU's `qemu64` CPU model. This Docker target builds Linux x86-64. Releases also include a native Apple Silicon macOS artifact; Intel macOS, Linux ARM64, and Windows are not shipped.
 
 ```sh

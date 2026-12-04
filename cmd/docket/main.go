@@ -39,6 +39,7 @@ func serve(arguments []string, output io.Writer) (result error) {
 			help.WriteString("Usage: docket serve [options]\n\n")
 			flags.SetOutput(&help)
 			flags.PrintDefaults()
+			help.WriteString("\nTo run this as a user service, use docket service install.\n")
 			_, err := output.Write(help.Bytes())
 			return err
 		}
