@@ -227,11 +227,23 @@
   function insertAttachment(attachment: Attachment): void {
     // Brackets in a display name would end the Markdown alt text early.
     const reference = `![${attachment.filename.replace(/[[\]]/g, "")}](${attachmentPath(attachment)})`;
-    if (!description.includes(reference)) {
+    if (description.includes(reference)) return;
+    const textarea = descriptionInput;
+    if (textarea && !textarea.hidden) {
+      const start = textarea.selectionStart ?? description.length;
+      const end = textarea.selectionEnd ?? start;
+      description = `${description.slice(0, start)}${reference}${description.slice(end)}`;
+      void tick().then(() => { textarea.focus(); textarea.setSelectionRange(start + reference.length, start + reference.length); });
+    } else {
+      // Rendering hides the textarea; switching to edit shows the insertion point.
       const trimmed = description.trimEnd();
+      const offset = trimmed === "" ? 0 : trimmed.length + 2;
       description = trimmed === "" ? `${reference}\n` : `${trimmed}\n\n${reference}\n`;
-      dirty = true;
+      descriptionEditing = true;
+      const caret = offset + reference.length;
+      void tick().then(() => { descriptionInput?.focus(); descriptionInput?.setSelectionRange(caret, caret); });
     }
+    dirty = true;
   }
   async function addAttachment(files: ArrayLike<File> | null | undefined): Promise<void> {
     if (pending || attachmentUploading || !project || !ticket) return;
@@ -258,22 +270,6 @@
       attachmentUploading = false;
       if (fileInput) fileInput.value = "";
     }
-  }
-  async function removeAttachment(attachment: Attachment): Promise<void> {
-    if (pending || attachmentUploading || !project || !ticket) return;
-    if (!confirm(`Remove ${attachment.filename}? Its bytes are deleted from the database.`)) return;
-    attachmentUploading = true;
-    attachmentError = "";
-    try {
-      await api(`${attachmentsPath(project.id, ticket.id)}/${attachment.id}`, { method: "DELETE" }, () => undefined);
-      attachments = attachments.filter((item) => item.id !== attachment.id);
-      const path = attachmentPath(attachment);
-      const reference = path === "" ? null : new RegExp(`!\\[[^\\]]*\\]\\(${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)\\n?`, "g");
-      if (reference?.test(description)) { description = description.replace(reference, ""); dirty = true; }
-      await loadHistory();
-      notify("Image removed. The rest of the ticket was not changed.");
-    } catch (failure) { attachmentError = failureMessage(failure); }
-    finally { attachmentUploading = false; }
   }
   function attachFromClipboard(event: ClipboardEvent): void {
     const files = Array.from(event.clipboardData?.files ?? []).filter((file) => ATTACHMENT_TYPES.includes(file.type));
@@ -442,7 +438,7 @@
 
 <svelte:window onbeforeunload={beforeunload} />
 <dialog id="ticket-dialog" class="ticket-dialog" bind:this={dialog} oncancel={(event) => { event.preventDefault(); close(); }}>
-  <div class="ticket-top"><span id="ticket-reference" class="mono muted">{ticket && project ? `${project.key}-${ticket.id}` : "NEW TICKET"}</span>{#if ticket}<span id="ticket-owner" class="owner-chip" class:scoped={ticket.owner_mode === "scoped"} title={ticket.owner_mode === "scoped" ? `Only ${ticket.owner_session} may edit this ticket` : "Any session may edit this ticket"}>{ticket.owner_mode === "scoped" ? `Scoped · ${ticket.owner_session}` : "Open"}</span>{/if}<div class="ticket-top-actions"><button id="archive-ticket" class="quiet" hidden={!ticket} disabled={pending} onclick={() => run(toggleArchive)}><Icon name={ticket?.archived ? "restore" : "archive"} />{ticket?.archived ? "Restore" : "Archive"}</button><button id="close-ticket" class="icon-button" aria-label="Close ticket" disabled={pending} onclick={close}><Icon name="close" /></button></div></div>
+  <div class="ticket-top"><div class="ticket-identity"><span id="ticket-reference" class="mono muted">{ticket && project ? `${project.key}-${ticket.id}` : "NEW TICKET"}</span>{#if ticket}<span id="ticket-owner" class="owner-chip" class:scoped={ticket.owner_mode === "scoped"} title={ticket.owner_mode === "scoped" ? `Only ${ticket.owner_session} may edit this ticket` : "Any session may edit this ticket"}>{ticket.owner_mode === "scoped" ? `Scoped · ${ticket.owner_session}` : "Open"}</span>{/if}</div><div class="ticket-top-actions"><button id="archive-ticket" class="quiet" hidden={!ticket} disabled={pending} onclick={() => run(toggleArchive)}><Icon name={ticket?.archived ? "restore" : "archive"} />{ticket?.archived ? "Restore" : "Archive"}</button><button id="close-ticket" class="icon-button" aria-label="Close ticket" disabled={pending} onclick={close}><Icon name="close" /></button></div></div>
   <div class="ticket-body" id="ticket-body">
   <p id="ticket-archived-banner" class="archived-banner" hidden={!ticket?.archived}><Icon name="archive" /> Archived ticket. Its description, comments, and history are retained.</p>
   {#if parentID !== null && project}
@@ -506,32 +502,16 @@
         <button id="edit-description" class="description-edit-target" type="button" aria-label="Edit description" disabled={pending} onfocus={() => run(editDescription)} onclick={() => run(editDescription)}></button>
         <div id="description-preview" class="markdown-content" aria-labelledby="description-label">{#if description}{@html descriptionHTML}{:else}<p class="muted">Add context, requirements, or acceptance criteria…</p>{/if}</div>
       </div>
-      <textarea id="ticket-description" bind:this={descriptionInput} bind:value={description} hidden={!descriptionEditing} rows="7" maxlength="16000" placeholder="Add context, requirements, or acceptance criteria…" disabled={pending} onpaste={attachFromClipboard}></textarea>
+      <textarea id="ticket-description" bind:this={descriptionInput} bind:value={description} hidden={!descriptionEditing} rows="7" maxlength="16000" placeholder="Add context, requirements, or acceptance criteria…" disabled={pending} onpaste={attachFromClipboard} ondragover={(event) => event.preventDefault()} ondrop={(event) => { event.preventDefault(); run(() => addAttachment(event.dataTransfer?.files)); }}></textarea>
+      <input id="image-input" class="sr-only" type="file" bind:this={fileInput} accept={ATTACHMENT_TYPES.join(",")} multiple onchange={(event) => run(() => addAttachment(event.currentTarget.files))} />
+      <div class="description-images">
+        <button id="add-image" class="quiet bordered" type="button" disabled={!ticket || pending || attachmentUploading || attachments.length >= ATTACHMENTS_MAX} onclick={() => fileInput?.click()}><Icon name="plus" /> Add image</button>
+        <span class="muted">{ticket ? "Pasted or dropped images are inserted at the cursor as Markdown." : "Save the ticket first to attach images."}</span>
+      </div>
+      {#if attachmentError}<p id="attachment-error" class="form-error" role="alert">{attachmentError}</p>{/if}
       <small>{descriptionEditing ? "Markdown supported. Save changes to render your description." : "Click or focus the description to edit Markdown."}</small>
     </div>
   </form>
-  <section id="attachments" class="attachments" aria-label="Images" aria-busy={attachmentsLoading || attachmentUploading} ondragover={(event) => event.preventDefault()} ondrop={(event) => { event.preventDefault(); run(() => addAttachment(event.dataTransfer?.files)); }}>
-    <div class="section-heading"><h3>Images <span class="muted">{attachments.length}</span></h3>
-      {#if ticket}<button id="add-image" class="quiet bordered" type="button" disabled={pending || attachmentUploading || attachments.length >= ATTACHMENTS_MAX} onclick={() => fileInput?.click()}><Icon name="plus" /> Add image</button>{/if}
-    </div>
-    {#if ticket}
-      <input id="image-input" class="sr-only" type="file" bind:this={fileInput} accept={ATTACHMENT_TYPES.join(",")} multiple onchange={(event) => run(() => addAttachment(event.currentTarget.files))} />
-      <div class="attachment-grid">
-        {#each attachments as attachment (attachment.id)}
-          <figure class="attachment" data-attachment-id={attachment.id}>
-            <img src={attachmentPath(attachment)} alt={attachment.filename} loading="lazy" />
-            <figcaption><span class="attachment-name">{attachment.filename}</span><span class="muted">{attachment.bytes < 1024 ? `${attachment.bytes} B` : `${Math.round(attachment.bytes / 1024)} KB`}</span>
-              <span class="attachment-actions"><button type="button" class="quiet" disabled={pending || attachmentUploading} onclick={() => insertAttachment(attachment)}>Insert</button><button type="button" class="quiet" aria-label={`Remove ${attachment.filename}`} disabled={pending || attachmentUploading} onclick={() => run(() => removeAttachment(attachment))}><Icon name="trash" /></button></span>
-            </figcaption>
-          </figure>
-        {:else}<p class="empty-activity">{attachmentsLoading ? "Loading images…" : "No images yet. Drop a PNG, JPEG, or GIF here, or paste one into the description."}</p>{/each}
-      </div>
-      <p id="attachment-error" class="form-error" role="alert">{attachmentError}</p>
-      <small>Images are stored inside the Docket database, so one backup file stays complete. Up to {ATTACHMENTS_MAX} per ticket, 5 MiB each.</small>
-    {:else}
-      <small class="muted">Save this ticket first, then images can be attached.</small>
-    {/if}
-  </section>
   {#if ticket && parentID === null && project}
     <section id="subtickets" class="subtickets" aria-label="Subtickets" aria-busy={subticketsLoading}>
       <div class="section-heading"><h3>Subtickets <span class="muted">{subtickets.length}{subticketsMore ? "+" : ""}</span></h3><button id="add-subticket" class="quiet bordered" disabled={pending} onclick={() => run(() => open(project!, null, project!.statuses[0], ticket!.id))}><Icon name="plus" /> Add subticket</button></div>
